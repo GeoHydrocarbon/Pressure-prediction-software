@@ -10,7 +10,7 @@ def main():
             stream.reconfigure(encoding='utf-8', errors='replace')
     if len(sys.argv) > 1 and sys.argv[1] == "--pressure-worker":
         module = sys.argv[2]
-        if module not in ("overpressure", "overpressure.slice_worker", "overpressure.seismic_geometry", "overpressure.browser_worker", "overpressure.rock_physics.worker"):
+        if module not in ("overpressure", "overpressure.slice_worker", "overpressure.seismic_geometry", "overpressure.browser_worker", "overpressure.rock_physics.worker", "overpressure.well_seismic"):
             raise ValueError("Unknown worker module")
         sys.argv = [module, *sys.argv[3:]]
         runpy.run_module(module, run_name="__main__")
@@ -110,6 +110,30 @@ def main():
                     after=source.stat();assert (before.st_size,before.st_mtime_ns)==(after.st_size,after.st_mtime_ns)
                     result['segy_import']=dict(passed=True,headers=settings['headers'],traces=panel.metadata['traces'],
                         inline=panel.metadata['inline_range'],crossline=panel.metadata['crossline_range'],section=True)
+                if len(sys.argv)>4:
+                    from copy import deepcopy
+                    from overpressure.well_seismic_dialog import WellSeismicDialog
+                    comparison=json.loads(Path(sys.argv[4]).read_text(encoding='utf-8'))
+                    window.library.wells=deepcopy(comparison['well_library']);window.library.refresh()
+                    window.catalog.assets=deepcopy(comparison['well_assets']);window.shell.time_depth_relations=deepcopy(comparison['time_depth_relations'])
+                    original_sources=window.shell.map_sources;window.shell.map_sources=lambda:[comparison]
+                    comparison_dialog=WellSeismicDialog(window.shell,'Comparison');comparison_dialog.auto.setChecked(False)
+                    try:
+                        comparison_dialog.screen_guard.available_rect=lambda:QRect(0,0,1600,1050)
+                        comparison_dialog.show();comparison_dialog.resize(1400,900)
+                        pair=comparison_dialog.table.cellWidget(0,3);pair.setCurrentIndex(pair.findData('Pp'))
+                        comparison_dialog.start();wait_for(lambda:comparison_dialog.process is None)
+                        assert comparison_dialog.result is not None,comparison_dialog.status.text()
+                        assert comparison_dialog.result['statistics'][0]['count']==9
+                        assert len(comparison_dialog.viewer.groups())==2
+                        comparison_dialog.axis.setCurrentIndex(1);assert comparison_dialog.viewer.base_axes[0].get_ylabel()=='TWT (ms)'
+                        comparison_dialog.save_result()
+                        saved=[c for c in window.library.wells[0]['curves'] if c.get('method')=='well_seismic'];assert len(saved)==1,comparison_dialog.status.text()
+                        assert Path(saved[0]['path']).is_file()
+                        comparison_dialog.grab().save(str(report.with_name(report.stem+'_well_seismic.png')))
+                        result['well_seismic']=True
+                    finally:
+                        comparison_dialog.close();comparison_dialog.deleteLater();window.shell.map_sources=original_sources
                 report.write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')
             except BaseException as exc:
                 import traceback

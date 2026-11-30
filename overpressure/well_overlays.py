@@ -54,6 +54,7 @@ class WellContext:
                 xy=np.concatenate([g[['x','y']].to_numpy(float) for g in heads[name]])
                 if np.isfinite(xy).all() and np.allclose(xy,xy[0],atol=1e-6,rtol=0):head=xy[0]
                 else:self.warnings.append(f'{name} 的井口坐标冲突或无效，未采用')
+            head_explicit=head is not None
             if name in paths:
                 import pandas as pd
                 trajectory=pd.concat(paths[name],ignore_index=True).sort_values('depth',kind='stable')
@@ -72,7 +73,7 @@ class WellContext:
                         if np.isfinite(first).all():head=first
             if head is None:continue
             library=libraries.get(name,{})
-            well=dict(name=name,head=head,trajectory=trajectory,time_depth_id=library.get('time_depth_id'),curves=[])
+            well=dict(name=name,head=head,head_explicit=head_explicit,trajectory=trajectory,time_depth_id=library.get('time_depth_id'),curves=[])
             for ref in library.get('curves',[]):
                 if ref['name']=='Depth':continue
                 ident=curve_id(name,ref);self.refs[ident]=(name,ref)

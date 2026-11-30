@@ -124,24 +124,52 @@ def main():
             assert event['event']==('live_preview' if operation=='well_live' else 'completed'),event
             assert event['result']['summary']['modeled_rows']>0
             if operation=='well_live':assert set((folder/'outputs').rglob('result.json'))==before
+        # Exercise the newly packaged module through the actual console launcher.
+        comparison=folder/'comparison.sgy';spec=segyio.spec();spec.format=5;spec.tracecount=4;spec.samples=np.arange(9)*2+1000
+        with segyio.create(str(comparison),spec) as f:
+            f.bin[segyio.BinField.Interval]=2000
+            for i in range(4):
+                f.header[i]={189:10+i//2,193:20+i%2,181:1000+i%2*25,185:2000+i//2*25,71:1,89:1,109:1000,115:9,117:2000}
+                f.trace[i]=np.arange(9,dtype='float32')+1000+i*100
+        logs=folder/'comparison_logs.csv';pd.DataFrame(dict(Depth=np.arange(1000,1018,2),Pp=np.arange(9)+1)).to_csv(logs,index=False)
+        heads=folder/'heads.csv';pd.DataFrame(dict(well=['Comparison'],X=[1000],Y=[2000])).to_csv(heads,index=False)
+        trajectory=folder/'trajectory.csv';pd.DataFrame(dict(well=['Comparison']*2,Depth=[1000,1016],X=[1000,1024],Y=[2000,2000])).to_csv(trajectory,index=False)
+        library=inspect_curve_file(logs,forced_well='Comparison',definitions=[dict(name='Pp',column='Pp',unit='MPa')]);library[0]['time_depth_id']='synthetic'
+        cc=dict(path=str(comparison),label='Synthetic pressure',unit='kPa',headers=cfg['seismic']['header_fields'],time_convention='twt',project_path=str(project),well_library=library,
+            time_depth_relations=[dict(id='synthetic',name='Synthetic TWT',config=dict(method='polynomial',coefficients=[0,1000],time_unit='s',time_convention='twt',depth_unit='m'))],
+            well_assets=[dict(kind='coordinates',path=str(heads),columns=dict(well='well',x='X',y='Y')),
+                         dict(kind='trajectory',path=str(trajectory),columns=dict(well='well',depth='Depth',x='X',y='Y'),depth_unit='m')])
+        comparison_config=folder/'comparison_config.json';comparison_config.write_text(json.dumps(cc),encoding='utf-8')
+        for mode in ('nearest','trajectory'):
+            output=folder/(mode+'.json')
+            request=dict(well='Comparison',sources=[dict(config=cc,unit='kPa',pair='Pp')],curves=[library[0]['curves'][1]],mode=mode,max_distance=25,output_file=str(output))
+            text=run('overpressure.well_seismic',[],json.dumps(request));assert json.loads(text.splitlines()[-1])['event']=='completed'
+            extracted=json.loads(output.read_text(encoding='utf-8'));curve=next(c for c in extracted['curves'] if c['kind']=='seismic')
+            assert curve['unit']=='MPa' and curve['values'][0]==1. and curve['time'][0]==1000 and curve['depth'][0]==1000
+            assert extracted['statistics'][0]['count']==9
+            if mode=='trajectory':assert curve['crossline'][-1]==21
         report = folder/'gui.json'
-        result = subprocess.run([str(gui),'--gui-smoke',str(report),str(seismic)],env=env,cwd=folder,timeout=90)
+        result = subprocess.run([str(gui),'--gui-smoke',str(report),str(seismic),str(comparison_config)],env=env,cwd=folder,timeout=120)
         if result.returncode or not report.exists():
             detail=report.read_text(encoding='utf-8') if report.exists() else 'No report'
             raise RuntimeError('Packaged GUI did not pass: '+detail)
         gui_report=json.loads(report.read_text(encoding='utf-8'))
         assert gui_report['gui']=='passed',gui_report
-        for field in ('blank_project','traditional_module','mixed_tracks','curve_styles','legend_settings','reopen_plot','rock_physics_live','rock_physics_save'):
+        for field in ('blank_project','traditional_module','mixed_tracks','curve_styles','legend_settings','reopen_plot','rock_physics_live','rock_physics_save','well_seismic'):
             assert gui_report[field],gui_report
         assert gui_report['segy_import']['passed'] and gui_report['segy_import']['section'],gui_report
         if len(sys.argv)>2:
             reports_dir=Path(sys.argv[2]).resolve();reports_dir.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(report,reports_dir/'packaged_gui.json')
             shutil.copyfile(report.with_suffix('.png'),reports_dir/'packaged_gui.png')
+            for suffix in ('_well_seismic','_rock_physics'):
+                image=report.with_name(report.stem+suffix+'.png')
+                if image.is_file():shutil.copyfile(image,reports_dir/('packaged_gui'+suffix+'.png'))
             (reports_dir/'packaged_checks.json').write_text(json.dumps(dict(status='passed',gui=gui_report,
                 checks=['CPU training','SEG-Y inference','geometry','slice reader','Map section','traditional trend',
                         'Eaton prediction','blank GUI','mixed tracks','curve styles','legend settings','reopen plot','SEG-Y import settings and preflight',
-                        'RF training','XGBoost training','RockPhyPy resources','rock physics live worker','rock physics saved worker','live GUI','saved GUI']),
+                        'RF training','XGBoost training','RockPhyPy resources','rock physics live worker','rock physics saved worker','live GUI','saved GUI',
+                        'well seismic nearest worker','well seismic trajectory worker','well seismic GUI and saved curves']),
                 ensure_ascii=False,indent=2),encoding='utf-8')
         print('Packaged CPU training, SEG-Y, Map section, Eaton, blank GUI, mixed tracks and legend smoke tests passed')
 

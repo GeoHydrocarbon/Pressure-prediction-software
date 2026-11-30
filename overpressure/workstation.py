@@ -259,6 +259,7 @@ class WorkstationShell:
         self.action(data,'检查井数据与地震对应关系',lambda:w.start_task('audit',[]),guard=True)
         self.action(results,'井曲线',lambda:self.show_page(0),'Ctrl+1')
         self.action(results,'成果图表',lambda:self.show_page(4),'Ctrl+5')
+        self.action(results,'井震曲线对比…',self.open_well_seismic)
         self.action(results,'地震切片',lambda:self.show_page(6),'Ctrl+6')
         self.action(results,'项目底图 Map',self.workspace.show_map,'Ctrl+M')
         windows=bar.addMenu('窗口(&W)')
@@ -279,6 +280,13 @@ class WorkstationShell:
 
     def open_training(self,name):
         self.w.algorithm.setCurrentIndex(self.w.algorithm.findData(name));self.show_page(1)
+
+    def open_well_seismic(self,well=''):
+        from .well_seismic_dialog import WellSeismicDialog
+        dialog=WellSeismicDialog(self,well if isinstance(well,str) else '')
+        try:dialog.exec()
+        finally:
+            dialog.cancel_work(quiet=True);dialog.viewer.stop();dialog.temporary.cleanup();dialog.deleteLater()
 
     def page_changed(self,index):
         if index in self.parameter_pages:
@@ -615,7 +623,9 @@ class WorkstationShell:
             menu.addAction('导入实测压力点…',lambda:self.w.library.import_files(well=well,measured=True))
             menu.addAction('导入井口坐标…',lambda:self.w.library.import_spatial('coordinates',well))
             menu.addAction('导入井轨迹…',lambda:self.w.library.import_spatial('trajectory',well))
-            if well:menu.addAction('应用时深关系…',lambda:self.apply_well_time_depth(well))
+            if well:
+                menu.addAction('应用时深关系…',lambda:self.apply_well_time_depth(well))
+                menu.addAction('井震曲线对比…',lambda:self.open_well_seismic(well))
             menu.addSeparator();menu.addAction('选择训练井与曲线',lambda:self.show_page(1))
             menu.addAction('批量井预测与验证',lambda:self.show_page(3));menu.addSeparator()
             menu.addAction('传统压力预测',lambda:self.open_traditional_for_well(well))

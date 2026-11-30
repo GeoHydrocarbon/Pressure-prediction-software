@@ -67,7 +67,7 @@ class TrackCanvas(FigureCanvasQTAgg):
 class CurveViewer(QWidget):
     def __init__(self,owner):
         super().__init__();self.owner=owner;self.worker=None;self.generation=0;self.pending=None;self.closing=False
-        self.datasets=[];self.weights=[];self.axes=[];self.base_axes=[];self.track_ids=[]
+        self.datasets=[];self.weights=[];self.axes=[];self.base_axes=[];self.track_ids=[];self.axis_label='Depth (m)'
         self.curve_styles={};self.assignments={};self.populating=False;self.track_drag=None
         self.legend_settings={};self.legends={};self.picked_legend=None;self.legend_release_cid=None
         layout=QVBoxLayout(self);self.caption=QLabel('双击查看单曲线；Ctrl / Shift 多选同井曲线后，右键绘制。');self.caption.setWordWrap(True);layout.addWidget(self.caption)
@@ -263,7 +263,7 @@ class CurveViewer(QWidget):
             base.grid(True,alpha=.18)
             for ax in list(unit_axes.values())[1:]:ax.grid(False)
             self.add_legend(base,unit_axes,datasets,handles)
-            if index==0:base.set_ylabel('Depth (m)')
+            if index==0:base.set_ylabel(self.axis_label)
         if finite_depth:
             low,high=min(finite_depth),max(finite_depth)
             if low==high:low-=.5;high+=.5
@@ -275,7 +275,7 @@ class CurveViewer(QWidget):
         self.legend_release_cid=self.canvas.mpl_connect('button_release_event',self.remember_legend_position)
         self.canvas.figure.suptitle(self.datasets[0]['well'],fontsize=12,fontfamily=[style.font_family,'Microsoft YaHei','DejaVu Sans'])
         description=self.datasets[0]['name'] if len(self.datasets)==1 else f'{len(self.datasets)} 条测井曲线'
-        self.caption.setText(f'{self.datasets[0]["well"]} · {description} · {self.mode.currentText()} · 共用深度轴（m）')
+        self.caption.setText(f'{self.datasets[0]["well"]} · {description} · {self.mode.currentText()} · {self.axis_label}')
         self.caption.setToolTip('各曲线按自身采样绘制，不重采样或插值；图框边缘调图片尺寸，虚线调道宽。')
         self.toolbar.update();self.canvas.draw_idle()
     def reorder_tracks(self,*_):
