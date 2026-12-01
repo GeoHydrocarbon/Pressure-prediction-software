@@ -15,16 +15,18 @@ from .runtime import worker_command, user_data_root
 from .seismic_view import Slice
 from .flow_layout import FlowLayout
 from .charts import FigureStyle, apply_typography
+from .plane_layers import PlaneLayers
 
 
-class MapView(QWidget):
+class MapView(PlaneLayers,QWidget):
     sectionReady = Signal(str, object, dict)
     sectionRemoved = Signal(str)
     opened = Signal(dict)
 
-    def __init__(self, owner):
+    def __init__(self, owner,plane_only=False):
         super().__init__()
         self.owner = owner
+        self.plane_only=plane_only
         self.process = None
         self.metadata = None
         self.geometry = {}
@@ -44,6 +46,7 @@ class MapView(QWidget):
         self.open_config = None
         self.generation = 0
         self.cache_path = None
+        self.pending_saved_section=None
         layout = QVBoxLayout(self)
         row = QHBoxLayout()
         self.dataset = QComboBox()
@@ -93,6 +96,7 @@ class MapView(QWidget):
         self.line_label = QLabel()
         row.addWidget(self.line_label)
         layout.addLayout(row)
+        self.init_plane_layers(layout)
         self.figure = Figure(figsize=(9, 6), layout='constrained')
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumSize(0,0)
@@ -117,7 +121,25 @@ class MapView(QWidget):
         self.canvas.mpl_connect('motion_notify_event', self.move)
         self.canvas.mpl_connect('button_release_event', self.release)
         self.canvas.mpl_connect('key_press_event', self.key_press)
+        from .project_drag import ObjectDropFilter
+        self.object_drop=ObjectDropFilter(self,owner,lambda rows:all(r.get('plane_attribute') or r.get('section_view') for r in rows),self.drop_planes,[self,self.canvas])
         self.draw_map()
+        if plane_only:
+            for widget in (self.dataset,self.tool,self.attribute,self.time,self.line_label):widget.hide()
+            for widget in self.findChildren(QPushButton):
+                if widget.text() in ('导入 SEG-Y…','重新载入','完成折线','移除选中剖面线'):widget.hide()
+            for widget in self.findChildren(QLabel):
+                if widget.text()=='显示数据':widget.hide()
+            self.status.setText('将左侧“平面属性”对象拖入此窗口显示。')
+
+    def drop_planes(self,records):
+        try:
+            for record in records:
+                if record.get('section_view'):self.owner.shell.open_section_view(record);continue
+                known=next((r for r in self.owner.shell.plane_attributes if r['id']==record.get('plane_attribute')),None)
+                if known is None:raise ValueError('平面对象已从项目移除，请重新选择')
+                self.add_plane(known)
+        except Exception as exc:self.status.setText('无法显示平面：'+str(exc))
 
     def set_datasets(self, datasets, selected=None):
         current = selected or self.dataset.currentData()
@@ -151,7 +173,7 @@ class MapView(QWidget):
         self.drag = None
         self.draw_map()
         if config is None:
-            self.status.setText('导入地震后显示工区底图；可从左侧对象或上方按钮导入。')
+            self.status.setText('已显示保存的平面属性，无需加载原始 SEG-Y。' if self.plane_layers else '导入地震后显示工区底图；可从左侧对象或上方按钮导入。')
             return
         self.open_config = config
         self.status.setText('正在读取地震道头和采样信息……')
@@ -234,8 +256,10 @@ class MapView(QWidget):
             with np.load(event['path'], allow_pickle=False) as data:
                 self.geometry = {name: data[name].copy() for name in data.files}
             self.coordinates.blockSignals(True)
-            self.coordinates.model().item(1).setEnabled(self.metadata['xy_available'])
-            self.coordinates.setCurrentIndex(1 if self.metadata['xy_available'] else 0)
+            plane_xy=self.planes_have_xy()
+            preferred_xy=self.coordinates.currentData()=='xy' if self.plane_layers else self.metadata['xy_available']
+            self.coordinates.model().item(1).setEnabled(self.metadata['xy_available'] or plane_xy)
+            self.coordinates.setCurrentIndex(1 if preferred_xy and (self.metadata['xy_available'] or plane_xy) else 0)
             self.coordinates.blockSignals(False)
             self.time.blockSignals(True)
             self.time.setRange(*self.metadata['time_range'])
@@ -243,6 +267,7 @@ class MapView(QWidget):
             self.time.setValue(float(np.mean(self.metadata['time_range'])))
             self.time.blockSignals(False)
             self.opened.emit(self.metadata)
+            self.restore_saved_section()
             self.draw_map()
             self.status.setText(f"{self.metadata['label']} · {self.metadata['traces']:,} 道；底图显示 {self.metadata['map_points']:,} 个道位置。选择剖面工具开始查看。")
             if self.metadata.get('warnings'):
@@ -276,6 +301,17 @@ class MapView(QWidget):
         else:
             self.draw_map(preserve=True)
 
+    def restore_saved_section(self):
+        entry=self.pending_saved_section
+        if not entry or not self.metadata or self.metadata.get('path')!=entry['source']:return
+        from copy import deepcopy
+        self.pending_saved_section=None
+        if entry['parameters']['coordinate_mode']=='xy' and not self.metadata['xy_available']:
+            self.status.setText('保存的剖面使用 XY 坐标，但当前地震没有有效 XY 坐标。');return
+        if self.coordinates.currentData()!=entry['parameters']['coordinate_mode']:self.paths={};self.draft=[]
+        self.coordinates.blockSignals(True);self.coordinates.setCurrentIndex(1 if entry['parameters']['coordinate_mode']=='xy' else 0);self.coordinates.blockSignals(False)
+        self.paths[entry['id']]=deepcopy(entry['parameters']);self.active_line=entry['id'];self.request_active_section()
+
     def coordinate_changed(self, *_):
         self.paths = {}
         self.active_line = None
@@ -298,6 +334,7 @@ class MapView(QWidget):
         if not self.geometry:
             return np.empty((0, 2))
         if self.coordinates.currentData() == 'xy':
+            if self.metadata and not self.metadata['xy_available']:return np.empty((0,2))
             return np.column_stack((self.geometry['x'], self.geometry['y']))
         return np.column_stack((self.geometry['crossline'], self.geometry['inline']))
 
@@ -306,7 +343,7 @@ class MapView(QWidget):
         self.draw_map(preserve=True)
 
     def draw_map(self, preserve=False):
-        previous = (self.ax.get_xlim(), self.ax.get_ylim()) if preserve and hasattr(self, 'ax') and self.geometry else None
+        previous = (self.ax.get_xlim(), self.ax.get_ylim()) if preserve and hasattr(self, 'ax') and (self.geometry or self.plane_layers) else None
         self.figure.clear()
         self.ax = self.figure.subplots()
         points = self.map_points()
@@ -322,6 +359,7 @@ class MapView(QWidget):
                 self.figure.colorbar(image, ax=self.ax, label=self.metadata.get('unit') or 'Amplitude')
             else:
                 self.ax.scatter(points[:, 0], points[:, 1], s=2, c='#9aaebd', linewidths=0, rasterized=True)
+        self.draw_plane_layers()
         for well in self.wells:
             trajectory=well.get('trajectory_xy' if xy else 'trajectory_lines')
             if trajectory:
@@ -350,12 +388,12 @@ class MapView(QWidget):
             self.ax.plot(points[:, 0], points[:, 1], 'o--', color='#cb641d', linewidth=1.)
         self.ax.set(xlabel='X (seismic coordinates)' if xy else 'Crossline',
                     ylabel='Y (seismic coordinates)' if xy else 'Inline',
-                    title=self.metadata['label'] + (' · time slice' if self.attribute.isChecked() and self.map_values is not None else ' · Map') if self.metadata else 'Project Map')
+                    title=self.metadata['label'] + (' · time slice' if self.attribute.isChecked() and self.map_values is not None else ' · Map') if self.metadata else 'Planar attributes' if self.plane_layers else 'Project Map')
         self.ax.set_aspect('equal' if self.equal_scale.isChecked() else 'auto', adjustable='box')
         self.ax.ticklabel_format(useOffset=False, style='plain')
         self.ax.grid(True, alpha=.18)
-        if not self.geometry:
-            self.ax.text(.5, .5, 'Import SEG-Y to display the project map', ha='center', va='center', transform=self.ax.transAxes)
+        if not self.geometry and not self.plane_layers:
+            self.ax.text(.5, .5, 'Drag a planar attribute here' if self.plane_only else 'Import SEG-Y to display the project map', ha='center', va='center', transform=self.ax.transAxes)
         if previous:
             self.ax.set_xlim(*previous[0])
             self.ax.set_ylim(*previous[1])
@@ -539,6 +577,7 @@ class MapView(QWidget):
 
     def reset_project(self):
         self.shutdown()
+        self.pending_saved_section=None
         self.desired_config = None
         self.open_config = None
         self.metadata = None
@@ -549,6 +588,7 @@ class MapView(QWidget):
         self.draft = []
         self.drag = None
         self.map_values = None
+        self.plane_layers=[];self.plane_cache.clear();self.rebuild_plane_list()
         self.line_label.clear()
         self.coordinates.blockSignals(True)
         self.coordinates.setCurrentIndex(0)

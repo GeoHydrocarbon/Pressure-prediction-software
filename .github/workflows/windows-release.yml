@@ -71,14 +71,21 @@ jobs:
           $version = python -c "from overpressure import __version__; print(__version__)"
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Version and tag do not match' }
           "version=$version`ncommit=$env:GITHUB_SHA`nruntime=Windows x64 CPU" | Out-File -Encoding utf8 dist/PressurePrediction/build-info.txt
-          Compress-Archive -Path dist/PressurePrediction -DestinationPath dist/PressurePrediction-Windows-x64-CPU.zip
-          $hash = (Get-FileHash dist/PressurePrediction-Windows-x64-CPU.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  PressurePrediction-Windows-x64-CPU.zip" | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          $runtime = "PressurePrediction-$version-Windows-x64-CPU.zip"
+          $source = "PressurePrediction-$version-source.zip"
+          Compress-Archive -Path dist/PressurePrediction -DestinationPath "dist/$runtime"
+          git archive --format=zip --output="dist/$source" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive creation failed' }
+          $hashes = @($runtime, $source) | ForEach-Object {
+            $hash = (Get-FileHash "dist/$_" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $_"
+          }
+          $hashes | Out-File -Encoding ascii dist/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: Windows-x64-CPU
           path: |
-            dist/PressurePrediction-Windows-x64-CPU.zip
+            dist/PressurePrediction-*.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
   publish:
@@ -105,5 +112,7 @@ jobs:
           $tag = "v$version"
           gh release view $tag --repo $env:GH_REPO 2>$null
           if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists; bump the version before publishing" }
-          gh release create $tag release-assets/PressurePrediction-Windows-x64-CPU.zip release-assets/SHA256SUMS.txt --repo $env:GH_REPO --target $env:GITHUB_SHA --title "超压预测软件 $tag · Windows CPU" --notes-file release_tools/README-windows.txt
+          $notes = "release_tools/RELEASE_NOTES-$version.md"
+          if (-not (Test-Path -LiteralPath $notes)) { $notes = 'release_tools/README-windows.txt' }
+          gh release create $tag "release-assets/PressurePrediction-$version-Windows-x64-CPU.zip" "release-assets/PressurePrediction-$version-source.zip" release-assets/SHA256SUMS.txt --repo $env:GH_REPO --target $env:GITHUB_SHA --title "超压预测软件 $tag · Windows CPU" --notes-file $notes
           if ($LASTEXITCODE -ne 0) { throw 'GitHub release creation failed' }

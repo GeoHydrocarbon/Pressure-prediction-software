@@ -75,7 +75,7 @@ class WellContext:
             library=libraries.get(name,{})
             well=dict(name=name,head=head,head_explicit=head_explicit,trajectory=trajectory,time_depth_id=library.get('time_depth_id'),curves=[])
             for ref in library.get('curves',[]):
-                if ref['name']=='Depth':continue
+                if ref['name']=='Depth' or ref.get('axis_domain')=='time':continue
                 ident=curve_id(name,ref);self.refs[ident]=(name,ref)
                 well['curves'].append(dict(id=ident,name=ref['name'],unit=ref.get('unit',''),mode='points' if ref.get('role')=='measurement' or ref['name']=='Pp' and ref.get('role')!='derived' else 'line'))
             self.wells[name]=well

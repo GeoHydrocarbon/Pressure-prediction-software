@@ -6,6 +6,8 @@ import numpy as np
 from .config import Project, unit_factor
 from .data import canonical_features, feature_validity
 from .time_depth import TimeDepth
+from .seismic_headers import input_headers
+from .segy_limits import duplicate_pair_count
 
 
 def predict_seismic_trial(project: Project, bundle_path, *, trace_start=0, trace_count=32, trace_stride=1, cancel_file=None, block_traces=None):
@@ -31,7 +33,8 @@ def inspect_seismic(project: Project, *, sample_attributes=True) -> dict:
         files = {key: stack.enter_context(segyio.open(str(path), "r", ignore_geometry=True)) for key, path in paths.items()}
         headers = {}
         for key, f in files.items():
-            h = {name: np.asarray(f.attributes(field)[:]).copy() for name, field in fields.items()}
+            mapped={**input_headers(cfg,key),**{name:fields[name] for name in ('delay_ms','interval_us','sample_count')}}
+            h = {name: np.asarray(f.attributes(field)[:]).copy() for name, field in mapped.items()}
             headers[key] = h
             intervals = np.unique(h["interval_us"])
             binary_dt = int(f.bin[segyio.BinField.Interval])
@@ -43,8 +46,7 @@ def inspect_seismic(project: Project, *, sample_attributes=True) -> dict:
                 raise ValueError(f"{key}: 空地震数据或采样点数不足")
             if len(np.unique(h["delay_ms"])) != 1:
                 warnings.append(f"{key}: 各道起始时间不同，预测时必须逐道构建时间轴")
-            pairs = np.stack((h["inline"], h["crossline"]), axis=1)
-            duplicate_pairs = len(pairs) - len(np.unique(pairs, axis=0))
+            duplicate_pairs = duplicate_pair_count(h['inline'],h['crossline'])
             if duplicate_pairs:
                 errors.append(f"{key}: 指定 Inline/Crossline 映射出现重复位置，请核对道头或处理叠前数据")
             stat = paths[key].stat()
@@ -53,6 +55,7 @@ def inspect_seismic(project: Project, *, sample_attributes=True) -> dict:
                             "header_ranges": {name: [int(v.min()), int(v.max())] for name, v in h.items()},
                             "duplicate_line_pairs": duplicate_pairs,
                             "sample_format": int(f.format)}
+            reports[key]['header_fields']=dict(input_headers(cfg,key))
         base, other = files["density"], files["impedance"]
         if base.tracecount != other.tracecount or len(base.samples) != len(other.samples):
             errors.append("密度与波阻抗的道数或采样点数不同")

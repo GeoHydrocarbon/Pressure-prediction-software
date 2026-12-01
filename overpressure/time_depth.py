@@ -8,6 +8,7 @@ class TimeDepth:
     """Convert valid input samples; legacy manual time limits are ignored."""
     def __init__(self,project:Project,*,time_bounds_seconds=None):
         self.config=dict(project.settings['time_depth']);cfg=self.config
+        if cfg.get('method')=='unset':raise ValueError('尚未设置时深关系，请先加载或设置有效关系。')
         self.seconds_per_unit={'s':1.,'ms':.001}.get(cfg['time_unit'])
         if self.seconds_per_unit is None:raise ValueError('时深关系时间单位必须为 s 或 ms')
         self.depth_factor=unit_factor('Depth',cfg['depth_unit'])

@@ -162,11 +162,13 @@ class SectionPlot(QWidget):
 
 class PlotSubWindow(QMdiSubWindow):
     """Retain both the document and its content when a user closes a plot."""
+    viewClosed=Signal()
     def closeEvent(self, event):
         # QMdiSubWindow's default close also closes its child widget. Showing
         # only the container afterwards leaves the retained canvas hidden.
         event.ignore()
         self.hide()
+        self.viewClosed.emit()
 
 
 class WorkspaceViews:
@@ -182,6 +184,7 @@ class WorkspaceViews:
         self.sections = {}
         self.traditional_documents = {}
         self.rock_physics_documents = {}
+        self.plane_maps={}
         # Existing page controls are retained, but their ownership belongs to a
         # module dialog or a plot document, rather than the central tab bar.
         router = self.owner.takeCentralWidget()
@@ -238,6 +241,40 @@ class WorkspaceViews:
         if not any(sub.isVisible() and sub is not self.map_window for sub in self.area.subWindowList()):
             self.map_window.showMaximized()
 
+    def all_maps(self):return [self.map]+[panel for _,panel in self.plane_maps.values()]
+
+    def new_plane_map(self,record=None,ident=None,title=None):
+        from uuid import uuid4
+        if len(self.plane_maps)>=8:raise ValueError('最多保留 8 个独立平面图窗，请从“绘图视图”移除不需要的图窗')
+        ident=ident or uuid4().hex;panel=MapView(self.owner,plane_only=True)
+        sub=self.add_document(title or f'平面图窗 {len(self.plane_maps)+1}',panel);self.plane_maps[ident]=(sub,panel)
+        sub.viewClosed.connect(lambda:self.shell.view_save_timer.start())
+        try:
+            if record:panel.add_plane(record)
+        except Exception:
+            self.remove_plane_map(ident);raise
+        sub.show();self.area.setActiveSubWindow(sub);self.shell.signature=None
+        if hasattr(self.shell,'view_save_timer'):self.shell.view_save_timer.start()
+        return sub,panel
+
+    def remove_plane_map(self,ident):
+        entry=self.plane_maps.pop(ident,None)
+        if entry:
+            sub,panel=entry;panel.shutdown();self.area.removeSubWindow(sub);sub.deleteLater()
+
+    def plane_map_states(self):
+        return [dict(id=ident,name=sub.windowTitle(),layers=panel.plane_layers,coordinates=panel.coordinates.currentData(),equal_scale=panel.equal_scale.isChecked(),visible=sub.isVisible()) for ident,(sub,panel) in self.plane_maps.items()]
+
+    def restore_plane_maps(self,states):
+        for ident in list(self.plane_maps):self.remove_plane_map(ident)
+        for state in states[:8]:
+            try:
+                sub,panel=self.new_plane_map(ident=state['id'],title=state['name']);panel.restore_plane_layers(state.get('layers',[]))
+                panel.coordinates.setCurrentIndex(1 if state.get('coordinates')=='xy' and panel.coordinates.model().item(1).isEnabled() else 0)
+                panel.equal_scale.setChecked(state.get('equal_scale',False))
+                if not state.get('visible',True):sub.hide()
+            except Exception as exc:self.owner.log.appendPlainText('平面图窗恢复失败：'+str(exc))
+
     def show_page(self, index):
         if index in self.module_dialogs:
             dialog = self.module_dialogs[index]
@@ -280,6 +317,7 @@ class WorkspaceViews:
             self.tile()
         sub.widget().update_section(section, metadata)
         sub.setWindowTitle(section.title)
+        self.shell.remember_section(ident,self.map.paths.get(ident,{}),metadata)
         # Updating a dragged line must leave the map active so a drag can continue.
 
     def overlay_changed(self,ident,settings):
@@ -353,6 +391,7 @@ class WorkspaceViews:
 
     def reset_project(self):
         self.map.reset_project()
+        for ident in list(self.plane_maps):self.remove_plane_map(ident)
         self.owner.rock_physics.stop()
         for sub in self.rock_physics_documents.values():
             self.area.removeSubWindow(sub);sub.deleteLater()
@@ -382,6 +421,8 @@ class WorkspaceViews:
         self.show_map()
 
     def shutdown(self):
+        self.shell.view_save_timer.stop()
+        for _,panel in self.plane_maps.values():panel.shutdown()
         self.map.shutdown()
         for dialog in self.module_dialogs.values():
             dialog.hide()

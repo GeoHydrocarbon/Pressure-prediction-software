@@ -1,7 +1,7 @@
 """Per-file SEG-Y header configuration and asynchronous, read-only preflight."""
 import json
 from pathlib import Path
-from PySide6.QtCore import QProcess,QProcessEnvironment,QTimer
+from PySide6.QtCore import QProcess,QProcessEnvironment
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QFormLayout,QLabel,QLineEdit,QComboBox,
     QSpinBox,QPushButton,QDialogButtonBox,QPlainTextEdit,QScrollArea,QWidget)
 from .runtime import worker_command,user_data_root
@@ -21,7 +21,7 @@ class SeismicImportDialog(QDialog):
         hint=QLabel('道头位置使用从 1 开始的字节编号，不是实际线号。先设置位置并预检，通过后才能导入。\n预检仅读取道头和采样信息，不读取地震幅值体。')
         hint.setWordWrap(True);form.addRow(hint)
         self.label=QLineEdit(initial.get('label',self.path.stem));self.unit=QLineEdit(initial.get('unit','Amplitude'))
-        form.addRow('数据名称',self.label);form.addRow('幅值单位（仅标注）',self.unit)
+        form.addRow('数据名称',self.label);form.addRow('源单位（物理属性预测将用于换算）',self.unit)
         self.convention=QComboBox();self.convention.addItems(['twt','owt']);self.convention.setCurrentText(initial.get('time_convention','twt'))
         form.addRow('时间类型（双程 / 单程）',self.convention)
         self.presets=QComboBox();self.presets.addItem('当前设置',dict(initial.get('headers',STANDARD)))
@@ -48,14 +48,16 @@ class SeismicImportDialog(QDialog):
         self.preview_button.clicked.connect(self.preview);self.presets.currentIndexChanged.connect(self.use_preset)
         self.convention.currentIndexChanged.connect(self.invalidate)
         self.screen_guard=WindowBoundsGuard(self)
-        QTimer.singleShot(0,self.preview)
+        self.summary.setPlainText('尚未预检。请先选择道头预设或填写起始字节及时间类型，再点击“读取道头并预检”。')
 
     def config(self):
         return dict(path=str(self.path),headers={key:edit.value() for key,edit in self.headers.items()},
                     time_convention=self.convention.currentText())
 
     def values(self):
-        return dict(self.config(),label=self.label.text().strip() or self.path.stem,unit=self.unit.text().strip() or 'Amplitude')
+        value=dict(self.config(),label=self.label.text().strip() or self.path.stem,unit=self.unit.text().strip() or 'Amplitude')
+        if self.checked is not None:value['preflight']=dict(self.checked,headers=value['headers'],time_convention=value['time_convention'])
+        return value
 
     def invalidate(self,*_):
         self.checked=None;self.checked_config=None;self.preview_complete=False;self.ok_button.setEnabled(False)
@@ -91,15 +93,16 @@ class SeismicImportDialog(QDialog):
             result=json.loads(output)
             lines=[]
             if 'traces' in result:
-                lines.extend([f"地震道数：{result['traces']:,}；每道采样点：{result['samples']:,}",
-                    f"Inline：{result['inline'][0]} ～ {result['inline'][1]}；Crossline：{result['crossline'][0]} ～ {result['crossline'][1]}",
-                    f"重复线号位置：{result['duplicate_pairs']:,}"])
+                lines.append(f"地震道数：{result['traces']:,}；每道采样点：{result['samples']:,}")
+            if 'inline' in result and 'crossline' in result:
+                lines.append(f"Inline：{result['inline'][0]} ～ {result['inline'][1]}；Crossline：{result['crossline'][0]} ～ {result['crossline'][1]}")
+            if 'duplicate_pairs' in result:lines.append(f"重复线号位置：{result['duplicate_pairs']:,}")
             if result.get('passed'):
                 lines.extend([f"采样间隔：{result['interval_ms']:g} ms；时间：{result['time_range'][0]:g} ～ {result['time_range'][1]:g} ms",
                     'XY 坐标：可用' if result['xy_available'] else 'XY 坐标：不可用，将使用线号底图',
                     '预检通过。请核对线号范围和道头设置后确认导入。'])
                 self.checked=result;self.checked_config=config;self.ok_button.setEnabled(True)
-            else:lines.append('预检未通过：'+result.get('error','未知错误')+'\n请修改道头设置，或选择相符的预设，再重新预检。')
+            else:lines.append('预检未通过：'+result.get('error','未知错误')+'\n'+result.get('advice','请根据具体错误检查文件及设置，再重新预检。'))
             self.summary.setPlainText('\n'.join(lines))
         except Exception as exc:self.summary.setPlainText('预检失败：'+(errors.strip() or str(exc) or proc.errorString()))
         finally:self.preview_complete=True;proc.deleteLater()

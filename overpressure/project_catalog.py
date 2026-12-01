@@ -48,7 +48,7 @@ class ProjectCatalog(QWidget):
 
     def remove(self):
         i=self.list.currentRow()
-        if i>=0:self.assets.pop(i); self.refresh()
+        if i>=0:self.owner.shell.remove_reference(dict(asset=i,path=self.assets[i]['path']))
 
     def edit_asset(self,*_):
         i=self.list.currentRow()
@@ -72,7 +72,7 @@ class ProjectCatalog(QWidget):
 
     def remove_horizon(self):
         i=self.hlist.currentRow()
-        if i>=0:self.horizons.pop(i); self.refresh()
+        if i>=0:self.owner.shell.remove_reference(dict(horizon=i,path=self.horizons[i]['path']))
 
     def use_horizon(self):
         i=self.hlist.currentRow()
@@ -99,7 +99,7 @@ class ProjectCatalog(QWidget):
         return dict(well_assets=deepcopy(self.assets),horizons=deepcopy(self.horizons),max_distance=self.distance.value(),vertical_fallback=self.vertical.isChecked())
 
     def well_config(self):
-        cfg=self.owner.collect_settings('seismic'); catalog=cfg['project_data']; assets=deepcopy(catalog['well_assets'])
+        cfg=self.owner.collect_settings('spatial'); catalog=cfg['project_data']; assets=deepcopy(catalog['well_assets'])
         for a in assets:a['path']=str(self.owner.project.resolve(a['path']))
         for well in self.owner.library.wells:
             for ref in well['curves']:

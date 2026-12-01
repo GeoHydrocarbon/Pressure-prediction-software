@@ -36,7 +36,16 @@ class CurveReader(QThread):
                 raw=tables[path]
                 if ref.get('well_column'):raw=raw.loc[raw[ref['well_column']].astype('string').str.strip().eq(ref.get('well_value',self.well)).fillna(False)]
                 if raw.empty:raise ValueError(f'{self.well} / {ref["name"]} 没有可读取的数据')
-                z=pd.to_numeric(raw[ref['depth_column']],errors='coerce').to_numpy(dtype=float,na_value=np.nan)*unit_factor('Depth',ref['depth_unit'])
+                domain='depth'
+                if ref.get('axis_domain')=='time':
+                    z=pd.to_numeric(raw['twt_ms'],errors='coerce').to_numpy(dtype=float,na_value=np.nan);domain='time'
+                    if ref.get('_plot_time_depth'):
+                        from .time_depth import TimeDepth
+                        from .config import Project
+                        td=TimeDepth(Project(Path(ref['_project_path']),{'time_depth':ref['_plot_time_depth']}))
+                        seconds=z/1000*(.5 if td.config['time_convention']=='owt' else 1.)
+                        z=td.transform(seconds,input_convention=td.config['time_convention']);domain='depth'
+                else:z=pd.to_numeric(raw[ref['depth_column']],errors='coerce').to_numpy(dtype=float,na_value=np.nan)*unit_factor('Depth',ref['depth_unit'])
                 x=pd.to_numeric(raw[ref['column']],errors='coerce').to_numpy(dtype=float,na_value=np.nan)
                 # Derived/custom names still carry physical units (e.g. Eaton
                 # MPa versus a measured kPa curve); normalize before overlay.
@@ -48,7 +57,9 @@ class CurveReader(QThread):
                 predicted=(ref.get('role') in ('derived','prediction') or ref.get('method')=='eaton' or
                            ref['column'] in ('Pp_pred','Pp_eaton'))
                 result.append(dict(x=x,z=z,unit=unit,well=self.well,name=ref['name'],source=path,column=ref['column'],
+                                   axis_domain=domain,
                                    points=ref.get('role')=='measurement' or (ref['name']=='Pp' and not predicted)))
+            if len({r['axis_domain'] for r in result})>1:raise ValueError('时间域井旁道不能与深度测井曲线直接叠加，请先为当前井应用时深关系。')
             if not self.isInterruptionRequested():self.loaded.emit(result)
         except Exception as exc:self.failed.emit(str(exc))
 
@@ -103,10 +114,27 @@ class CurveViewer(QWidget):
         self.canvas.mpl_connect('pick_event',self.pick_legend)
         self.update_track_panel()
     def show_curve(self,well,ref):self.show_curves(well,[ref])
+    def enable_project_drop(self):
+        from .project_drag import ObjectDropFilter
+        def receive(records):
+            if len({r.get('well') for r in records})!=1:
+                self.caption.setText('请将同一口井的曲线拖入同一绘图窗口。');return
+            well=records[0]['well'];library=next((w for w in self.owner.library.wells if w['name']==well),{})
+            available={r['name']:r for r in library.get('curves',[])}
+            names=[d['name'] for d in self.datasets if d['well']==well and d['name'] in available]
+            names=list(dict.fromkeys(names+[r['curve'] for r in records]))
+            if any(name not in available for name in names):self.caption.setText('曲线对象已改变，请重新选择。');return
+            self.show_curves(well,[available[name] for name in names],overlay=self.mode.currentIndex()==1)
+        self.object_drop=ObjectDropFilter(self,self.owner,lambda rows:all('curve' in r for r in rows),receive,[self,self.canvas])
     def show_curves(self,well,refs,overlay=False):
         if not refs:return
         refs=deepcopy(refs)
-        for ref in refs:ref['path']=str(self.owner.project.resolve(ref['path']))
+        library=next((w for w in self.owner.library.wells if w['name']==well),{})
+        relation=next((r for r in self.owner.shell.time_depth_relations if r['id']==library.get('time_depth_id')),None)
+        for ref in refs:
+            ref['path']=str(self.owner.project.resolve(ref['path']))
+            if ref.get('axis_domain')=='time' and relation:
+                ref['_plot_time_depth']=deepcopy(relation['config']);ref['_project_path']=str(self.owner.project.path)
         self.mode.blockSignals(True);self.mode.setCurrentIndex(int(overlay));self.mode.blockSignals(False)
         self.generation+=1;self.closing=False;request=(well,refs,self.generation)
         self.caption.setText(f'正在读取 {well} / {len(refs)} 条曲线…')
@@ -124,6 +152,9 @@ class CurveViewer(QWidget):
         if self.pending is not None and not self.closing:
             request=self.pending;self.pending=None;self.start_read(request)
     def render(self,data):
+        domains={row.get('axis_domain') for row in ([data] if isinstance(data,dict) else data)}
+        if domains=={'time'}:self.axis_label='TWT (ms)'
+        elif domains=={'depth'}:self.axis_label='Depth (m)'
         previous={self.identity(d):self.curve_styles[d['name']] for d in self.datasets if d['name'] in self.curve_styles}
         self.datasets=[data] if isinstance(data,dict) else list(data)
         self.assignments={d['name']:i+1 for i,d in enumerate(self.datasets)}

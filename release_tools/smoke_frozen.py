@@ -140,6 +140,14 @@ def main():
             well_assets=[dict(kind='coordinates',path=str(heads),columns=dict(well='well',x='X',y='Y')),
                          dict(kind='trajectory',path=str(trajectory),columns=dict(well='well',depth='Depth',x='X',y='Y'),depth_unit='m')])
         comparison_config=folder/'comparison_config.json';comparison_config.write_text(json.dumps(cc),encoding='utf-8')
+        plane_output=folder/'plane_results.json'
+        run('overpressure.plane_attribute',[],json.dumps(dict(source=cc,name='Synthetic plane',mode='time',time_ms=1004,
+            unit='kPa',output_dir=str(folder/'planes'),window_ms=0,count=2,increment_ms=2,output_file=str(plane_output))))
+        planes=json.loads(plane_output.read_text(encoding='utf-8'))['planes'];assert len(planes)==2
+        np.testing.assert_allclose(np.load(Path(planes[0]['path'])/'values.npy'),np.array([1002,1102,1202,1302])*.001)
+        csv=folder/'plane_export.csv'
+        run('overpressure.plane_attribute',[],json.dumps(dict(operation='export',plane_path=planes[0]['path'],target=str(csv),output_file=str(folder/'export_result.json'))))
+        assert len(pd.read_csv(csv))==4
         for mode in ('nearest','trajectory'):
             output=folder/(mode+'.json')
             request=dict(well='Comparison',sources=[dict(config=cc,unit='kPa',pair='Pp')],curves=[library[0]['curves'][1]],mode=mode,max_distance=25,output_file=str(output))
@@ -155,21 +163,23 @@ def main():
             raise RuntimeError('Packaged GUI did not pass: '+detail)
         gui_report=json.loads(report.read_text(encoding='utf-8'))
         assert gui_report['gui']=='passed',gui_report
-        for field in ('blank_project','traditional_module','mixed_tracks','curve_styles','legend_settings','reopen_plot','rock_physics_live','rock_physics_save','well_seismic'):
+        for field in ('blank_project','traditional_module','mixed_tracks','curve_styles','legend_settings','reopen_plot','rock_physics_live','rock_physics_save','well_seismic','seismic_time_depth_selection','project_object_removal','project_seismic_inputs','plane_objects'):
             assert gui_report[field],gui_report
-        assert gui_report['segy_import']['passed'] and gui_report['segy_import']['section'],gui_report
+        assert gui_report['segy_import']['passed'] and gui_report['segy_import']['section'] and gui_report['segy_import']['manual_preflight'],gui_report
         if len(sys.argv)>2:
             reports_dir=Path(sys.argv[2]).resolve();reports_dir.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(report,reports_dir/'packaged_gui.json')
             shutil.copyfile(report.with_suffix('.png'),reports_dir/'packaged_gui.png')
-            for suffix in ('_well_seismic','_rock_physics'):
+            for suffix in ('_well_seismic','_rock_physics','_prediction_relation','_plane_map'):
                 image=report.with_name(report.stem+suffix+'.png')
                 if image.is_file():shutil.copyfile(image,reports_dir/('packaged_gui'+suffix+'.png'))
             (reports_dir/'packaged_checks.json').write_text(json.dumps(dict(status='passed',gui=gui_report,
                 checks=['CPU training','SEG-Y inference','geometry','slice reader','Map section','traditional trend',
                         'Eaton prediction','blank GUI','mixed tracks','curve styles','legend settings','reopen plot','SEG-Y import settings and preflight',
                         'RF training','XGBoost training','RockPhyPy resources','rock physics live worker','rock physics saved worker','live GUI','saved GUI',
-                        'well seismic nearest worker','well seismic trajectory worker','well seismic GUI and saved curves']),
+                        'well seismic nearest worker','well seismic trajectory worker','well seismic GUI and saved curves',
+                        'explicit prediction time-depth selector','persistent reference-only removal','project seismic input reuse',
+                        'plane batch worker and exact values','full plane CSV export','plane GUI extraction, drag, layer styles and reopen']),
                 ensure_ascii=False,indent=2),encoding='utf-8')
         print('Packaged CPU training, SEG-Y, Map section, Eaton, blank GUI, mixed tracks and legend smoke tests passed')
 

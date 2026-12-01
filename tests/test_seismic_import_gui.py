@@ -41,6 +41,10 @@ class SeismicImportGuiTests(unittest.TestCase):
 
     def test_precheck_blocks_wrong_headers_then_accepts_legacy_and_invalidates_changes(self):
         dialog=SeismicImportDialog(self.window,self.path,dict(headers=STANDARD));dialog.show();self.addCleanup(dialog.reject)
+        self.app.processEvents();QTest.qWait(100);self.app.processEvents()
+        self.assertIsNone(dialog.process);self.assertFalse(dialog.preview_complete);self.assertIn('尚未预检',dialog.summary.toPlainText())
+        dialog.headers['x'].setValue(73);self.app.processEvents();self.assertIsNone(dialog.process)
+        dialog.preview_button.click()
         self.wait(lambda:dialog.process is None and '未通过' in dialog.summary.toPlainText())
         self.assertFalse(dialog.ok_button.isEnabled());self.assertIn('0 ～ 0',dialog.summary.toPlainText())
         dialog.presets.setCurrentIndex(2);dialog.preview_button.click()
@@ -54,6 +58,7 @@ class SeismicImportGuiTests(unittest.TestCase):
         def configure(dialog):
             self.assertEqual(shell.extra_volumes,[])
             dialog.presets.setCurrentIndex(2);dialog.show()
+            self.app.processEvents();self.assertIsNone(dialog.process);dialog.preview_button.click()
             self.wait(lambda:dialog.process is None and dialog.checked is not None)
             dialog.accept();return dialog.result()
         self.window.hidden.setText('unfinished unrelated training edit')
@@ -76,6 +81,30 @@ class SeismicImportGuiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.window.shell.extra_volumes,[])
         for dialog in self.window.findChildren(SeismicImportDialog):self.assertIsNone(dialog.process)
+
+    def test_prediction_input_edits_and_opening_settings_wait_for_manual_scan(self):
+        self.window.den_path.setText(str(self.path))
+        for key,value in LEGACY.items():self.window.header_edits[key].setValue(value)
+        self.window.shell.show_page(0,1)
+        QTest.qWait(900);self.app.processEvents()
+        self.assertIsNone(self.window.geometry_process);self.assertFalse(self.window.geometry_timer.isActive())
+        self.assertIsNone(self.window.shell.workspace.map.process)
+        self.assertIn('请先确认',self.window.data_geometry_label.text())
+        self.window.refresh_seismic_geometry();self.wait(lambda:self.window.geometry_process is None and self.window.geometry_confirmed_signature is not None)
+        self.assertIn('10～11',self.window.data_geometry_label.text())
+        self.window.header_edits['inline'].setValue(189);self.app.processEvents()
+        self.assertIsNone(self.window.geometry_confirmed_signature);self.assertIsNone(self.window.geometry_process)
+
+    def test_capacity_error_does_not_tell_user_to_change_headers(self):
+        import json
+        dialog=SeismicImportDialog(self.window,self.path,dict(headers=LEGACY));self.addCleanup(dialog.reject)
+        class Reply:
+            def readAllStandardOutput(self):return json.dumps(dict(passed=False,traces=5_000_001,samples=1644,error='超过 500 万道',error_code='capacity',advice='请分卷导入，无需修改道头。')).encode('utf-8')
+            def readAllStandardError(self):return b''
+            def deleteLater(self):pass
+        process=Reply();dialog.process=process;dialog.finished(process,dialog.config())
+        self.assertIn('5,000,001',dialog.summary.toPlainText());self.assertNotIn('请修改道头设置',dialog.summary.toPlainText())
+        self.assertFalse(dialog.ok_button.isEnabled())
 
 
 if __name__=='__main__':unittest.main()

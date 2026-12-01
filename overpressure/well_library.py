@@ -63,6 +63,7 @@ def read_library_frame(project,names,features,target='Pp',*,require_labels=True,
     if not names:raise ValueError('请在训练设置中至少选择一口井')
     tables={};sources={};frames=[];units=expected_units or feature_units(project.settings,features)
     def read_curve(ref,name,as_target=False):
+        if ref.get('axis_domain')=='time':raise ValueError(f'曲线 {name} 仍为时间域；请应用时深关系后重新提取深度曲线再用于训练。')
         path=project.resolve(ref['path']);key=str(path)
         if key not in tables:
             tables[key]=read_table(path,dtype={ref['well_column']:'string'} if ref.get('well_column') else None)

@@ -56,6 +56,8 @@ class WorkstationShell:
     def __init__(self,window):
         self.w=window;self.results=[];self.signature=None;self.parameter_user_visible=True
         self.extra_volumes=[];self.map_signature=None;self.saved_map_state={};self.model_aliases={};self.time_depth_relations=[]
+        self.well_seismic_state={}
+        self.plane_attributes=[];self.section_views=[]
         for panel in (window.train_files,window.well_prediction.log_files,window.well_prediction.point_files):
             panel.list.setMaximumHeight(135)
         self.project_key=str(window.project.path.resolve())
@@ -83,7 +85,8 @@ class WorkstationShell:
         window.setCentralWidget(window.pages)
         window.setDockOptions(window.DockOption.AllowTabbedDocks | window.DockOption.AllowNestedDocks)
         self.project_dock=self.dock('项目对象','projectObjects',Qt.DockWidgetArea.LeftDockWidgetArea)
-        self.tree=QTreeWidget();self.tree.setHeaderHidden(True);self.tree.setIndentation(16)
+        from .project_drag import ProjectTree
+        self.tree=ProjectTree(window);self.tree.setHeaderHidden(True);self.tree.setIndentation(16)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setMinimumWidth(150);self.tree.setUniformRowHeights(True)
         self.tree.itemDoubleClicked.connect(self.open_item)
@@ -111,6 +114,8 @@ class WorkstationShell:
         window.statusBar().addPermanentWidget(window.project_label)
         from .workspace_views import WorkspaceViews
         self.workspace=WorkspaceViews(self)
+        self.curve_viewer.enable_project_drop()
+        self.view_save_timer=QTimer(window);self.view_save_timer.setSingleShot(True);self.view_save_timer.setInterval(800);self.view_save_timer.timeout.connect(self.save_view_state)
         for choice,edit in ((window.well_model_choice,window.bundle_path),(window.seismic_model_choice,window.seismic_bundle)):
             choice.currentIndexChanged.connect(lambda index,c=choice,e=edit:e.setText(c.currentData() or '') if index >= 0 else None)
             edit.textChanged.connect(self.refresh_model_choices)
@@ -155,7 +160,6 @@ class WorkstationShell:
         if index==2:self.open_time_depth();return
         if index==0 and tab in (1,2):
             self.w.data_tabs.setCurrentIndex(tab);self.data_dialog.show();self.data_dialog.raise_()
-            if tab==1:self.w.geometry_timer.start()
             return
         self.w.nav.setCurrentRow(index)
         self.w.pages.setCurrentIndex(index)
@@ -163,6 +167,7 @@ class WorkstationShell:
         if tab is not None:self.w.data_tabs.setCurrentIndex(tab)
 
     def open_time_depth(self,method=None):
+        self.editing_time_depth_id=None
         if method is not None:self.w.td_method.setCurrentText(method)
         self.time_depth_dialog.show();self.time_depth_dialog.raise_();self.time_depth_dialog.activateWindow()
 
@@ -178,6 +183,7 @@ class WorkstationShell:
         from .time_depth_library import relation
         entry=relation(self.w.project,config)
         if not any(r['id']==entry['id'] for r in self.time_depth_relations):self.time_depth_relations.append(entry)
+        self.w.refresh_seismic_time_depth_choices()
         return entry
 
     def capture_time_depth(self):
@@ -212,11 +218,12 @@ class WorkstationShell:
     def open_saved_time_depth(self,ident):
         entry=next((r for r in self.time_depth_relations if r['id']==ident),None)
         if entry is None:return
-        self.capture_time_depth();cfg=entry['config'];w=self.w
+        self.editing_time_depth_id=None
+        cfg=entry['config'];w=self.w
         w.td_method.setCurrentText(cfg['method']);w.td_file.setText(cfg.get('table_file',''))
         if 'coefficients' in cfg:w.coefficients.setText(', '.join(map(str,cfg['coefficients'])))
         w.td_unit.setCurrentText(cfg['time_unit']);w.td_convention.setCurrentText(cfg['time_convention']);w.td_depth_unit.setCurrentText(cfg['depth_unit'])
-        self.open_time_depth()
+        self.open_time_depth();self.editing_time_depth_id=ident
 
     def import_batch(self,panel,page):
         self.show_page(page);panel.choose_files();self.refresh_tree()
@@ -260,6 +267,8 @@ class WorkstationShell:
         self.action(results,'井曲线',lambda:self.show_page(0),'Ctrl+1')
         self.action(results,'成果图表',lambda:self.show_page(4),'Ctrl+5')
         self.action(results,'井震曲线对比…',self.open_well_seismic)
+        self.action(results,'提取井旁地震道…',self.open_well_extraction)
+        self.action(results,'提取平面属性…',self.open_plane_extraction)
         self.action(results,'地震切片',lambda:self.show_page(6),'Ctrl+6')
         self.action(results,'项目底图 Map',self.workspace.show_map,'Ctrl+M')
         windows=bar.addMenu('窗口(&W)')
@@ -286,7 +295,129 @@ class WorkstationShell:
         dialog=WellSeismicDialog(self,well if isinstance(well,str) else '')
         try:dialog.exec()
         finally:
-            dialog.cancel_work(quiet=True);dialog.viewer.stop();dialog.temporary.cleanup();dialog.deleteLater()
+            dialog.cancel_work();dialog.viewer.stop();dialog.temporary.cleanup();dialog.deleteLater()
+
+    def open_well_extraction(self,well=''):
+        from .well_seismic_dialog import WellSeismicDialog
+        dialog=WellSeismicDialog(self,well if isinstance(well,str) else '')
+        dialog.set_extraction_mode()
+        try:dialog.exec()
+        finally:
+            dialog.cancel_work();dialog.viewer.stop();dialog.temporary.cleanup();dialog.deleteLater()
+
+    def open_plane_extraction(self,path=''):
+        from .plane_attribute_dialog import PlaneAttributeDialog
+        dialog=PlaneAttributeDialog(self,path if isinstance(path,str) else '')
+        try:dialog.exec()
+        finally:dialog.done(0);dialog.deleteLater()
+
+    def register_planes(self,records):
+        from copy import deepcopy
+        old=deepcopy(self.plane_attributes);names={r['name'] for r in old}
+        try:
+            for record in records:
+                path=self.w.project.resolve(record['path']);meta=json.loads((path/'plane.json').read_text(encoding='utf-8'))
+                if meta.get('artifact')!='plane_attribute' or meta.get('status')!='completed':raise ValueError('平面成果尚未完成')
+                if any(str(self.w.project.resolve(r['path'])).casefold()==str(path).casefold() for r in self.plane_attributes):continue
+                record=dict(record,path=str(path));base=record['name'];number=1
+                while record['name'] in names:number+=1;record['name']=base+f' ({number})'
+                names.add(record['name']);self.plane_attributes.append(record)
+            self.persist_workspace()
+        except Exception:self.plane_attributes=old;raise
+        self.signature=None;self.refresh_tree()
+
+    def import_planes(self):
+        folder=QFileDialog.getExistingDirectory(self.w,'选择平面成果目录或整批提取目录',str(self.w.project.path.parent))
+        if not folder:return
+        from .plane_attribute import load_preview
+        from uuid import uuid4
+        try:
+            root=Path(folder);paths=[root] if (root/'plane.json').is_file() else sorted(root.glob('plane_*/plane.json'))
+            paths=[path.parent if path.is_file() else path for path in paths]
+            if not paths:raise ValueError('该目录不包含已提取的平面成果')
+            records=[]
+            for path in paths:
+                meta,_=load_preview(path,1);records.append(dict(id=uuid4().hex,path=str(path),name=meta['name'],unit=meta['unit'],valid_points=meta['valid_points']))
+            self.register_planes(records)
+        except Exception as exc:QMessageBox.warning(self.w,'无法加载平面成果',str(exc))
+
+    def show_plane(self,record,new_window=False):
+        try:
+            item=next((r for r in self.plane_attributes if r['id']==record['plane_attribute']),None)
+            if item is None:raise ValueError('平面对象已移除')
+            if new_window:self.workspace.new_plane_map(item)
+            else:self.workspace.show_map();self.workspace.map.add_plane(item)
+        except Exception as exc:QMessageBox.warning(self.w,'无法显示平面',str(exc))
+
+    def rename_plane(self,record):
+        item=next((r for r in self.plane_attributes if r['id']==record['plane_attribute']),None)
+        if item is None:return
+        name,ok=QInputDialog.getText(self.w,'重命名平面属性','名称',text=item['name']);name=name.strip()
+        if not ok or not name or name==item['name']:return
+        if any(r['name']==name for r in self.plane_attributes):QMessageBox.information(self.w,'名称重复','请使用不同名称。');return
+        old=item['name'];item['name']=name
+        try:self.persist_workspace()
+        except Exception as exc:item['name']=old;QMessageBox.warning(self.w,'未保存',str(exc));return
+        for panel in self.workspace.all_maps():
+            for layer in panel.plane_layers:
+                if layer['path']==item['path']:layer['name']=name
+            panel.rebuild_plane_list();panel.draw_map(preserve=True)
+        self.signature=None;self.refresh_tree()
+
+    def plane_properties(self,record):
+        from .plane_attribute import STATISTICS
+        try:
+            path=self.w.project.resolve(record['path']);meta=json.loads((path/'plane.json').read_text(encoding='utf-8'));parameters=meta['parameters']
+            name=next((r['name'] for r in self.plane_attributes if r['id']==record['plane_attribute']),meta['name'])
+            lines=[f'名称：{name}',f'源地震体：{meta["source"]["path"]}',f'源单位：{meta.get("source_unit",meta["source"].get("unit",""))}',f'成果单位：{meta["unit"]}',
+                '提取类型：'+('固定时间' if parameters['mode']=='time' else '沿层位'),f'地震时间类型：{parameters["time_convention"]}',
+                f'固定时间：{parameters.get("time_ms")} ms' if parameters['mode']=='time' else f'层位：{parameters["horizon_name"]}',
+                f'时间偏移：{parameters["start_shift_ms"]} ms',f'窗口总宽：{parameters["window_ms"]} ms',
+                '统计方式：'+STATISTICS.get(parameters['statistic'],'相邻有效样点线性取值'),f'至少有效比例：{parameters["min_valid_fraction"]:.0%}',
+                f'线号范围：{parameters.get("line_range") or "全部实际道"}',f'实际道数：{meta["points"]:,}',f'有效取值数：{meta["valid_points"]:,}',f'数值范围：{meta["value_range"]}',f'成果目录：{path}']
+            QMessageBox.information(self.w,'平面提取参数','\n'.join(lines))
+        except Exception as exc:QMessageBox.warning(self.w,'无法读取平面参数',str(exc))
+
+    def export_plane(self,record):
+        item=next((r for r in self.plane_attributes if r['id']==record['plane_attribute']),None)
+        if item is None:return
+        target,_=QFileDialog.getSaveFileName(self.w,'导出完整平面数据',item['name']+'.csv','CSV (*.csv)')
+        if not target:return
+        if Path(target).suffix.lower()!='.csv':target+='.csv'
+        from .plane_attribute_dialog import PlaneAttributeDialog
+        dialog=PlaneAttributeDialog(self);dialog.export_existing(self.w.project.resolve(item['path']),target)
+        try:dialog.exec()
+        finally:dialog.stop();dialog.deleteLater()
+
+    def remember_section(self,ident,record,metadata):
+        from copy import deepcopy
+        if not record:return
+        entry=dict(id=ident,source=metadata['source'],name=record['label'],parameters=deepcopy(record))
+        previous=next((r for r in self.section_views if r['id']==ident),None)
+        if previous==entry:return
+        if previous:self.section_views.remove(previous)
+        self.section_views.append(entry);self.signature=None
+        if hasattr(self,'view_save_timer'):self.view_save_timer.start()
+
+    def save_view_state(self):
+        try:self.persist_workspace()
+        except Exception as exc:self.w.status.setText('视图设置未保存：'+str(exc))
+
+    def open_section_view(self,record):
+        from copy import deepcopy
+        item=next((r for r in self.section_views if r['id']==record['section_view']),None)
+        if item is None:return
+        if not any(r['path']==item['source'] for r in self.map_sources()):
+            QMessageBox.information(self.w,'源数据未加载','请先将该视图的源地震体重新导入项目。');return
+        panel=self.workspace.map
+        from .volume_reader import stamp
+        path=self.w.project.resolve(item['source']);actual=path/'pressure.sgy' if path.is_dir() else path
+        fresh=panel.metadata and panel.metadata.get('path')==item['source'] and panel.metadata.get('stamp')==stamp(actual)
+        if fresh and item['id'] in self.workspace.sections and panel.paths.get(item['id'])==item['parameters']:
+            sub=self.workspace.sections[item['id']];sub.show();self.workspace.area.setActiveSubWindow(sub);self.workspace.tile();return
+        self.open_map_source(item['source']);panel.pending_saved_section=deepcopy(item)
+        if not fresh and panel.metadata and panel.metadata.get('path')==item['source']:panel.reload();return
+        if panel.metadata and panel.metadata.get('path')==item['source']:panel.restore_saved_section()
 
     def page_changed(self,index):
         if index in self.parameter_pages:
@@ -326,6 +457,8 @@ class WorkstationShell:
         self.page_changed(w.pages.currentIndex())
 
     def project_changed(self):
+        if hasattr(self,'view_save_timer'):self.view_save_timer.stop()
+        self.editing_time_depth_id=None
         self.w.project_label.setToolTip(str(self.w.project.path))
         self.w.setWindowTitle(f'{self.w.settings.get("name",self.w.project.path.stem)} · 超压预测工作站')
         key=str(self.w.project.path.resolve())
@@ -337,8 +470,13 @@ class WorkstationShell:
         self.results=list(state.get('results',[]))
         self.model_aliases=dict(state.get('model_aliases',{}))
         self.time_depth_relations=list(state.get('time_depth_relations',[]))
+        self.well_seismic_state=dict(state.get('well_seismic',{}))
+        self.plane_attributes=list(state.get('plane_attributes',[]));self.section_views=list(state.get('section_views',[]))
+        self.w.refresh_seismic_time_depth_choices(state.get('seismic_time_depth_id') or '')
         self.extra_volumes=list(state.get('seismic_volumes',[]))
         self.saved_map_state=dict(state.get('map',{}))
+        self.workspace.map.restore_plane_layers(self.saved_map_state.get('plane_layers',[]))
+        self.workspace.restore_plane_maps(state.get('plane_map_views',[]))
         for attr,key in [('bundle_path','well_model'),('seismic_bundle','seismic_model'),('refit_cv','refit_cv')]:
             getattr(self.w,attr).setText(state.get(key,''))
         self.map_signature=None
@@ -357,9 +495,11 @@ class WorkstationShell:
         map_state=dict(source=(panel.dataset.currentData() or {}).get('path',''),coordinates=panel.coordinates.currentData(),
                        time_ms=panel.time.value(),time_slice=panel.attribute.isChecked(),equal_scale=panel.equal_scale.isChecked(),
                        sections=[dict(record,view_id=key) for key,record in list(panel.paths.items())[:64]])
-        return dict(results=self.results,seismic_volumes=self.extra_volumes,model_aliases=self.model_aliases,time_depth_relations=self.time_depth_relations,
+        map_state['plane_layers']=panel.plane_layers
+        return dict(results=self.results,seismic_volumes=self.extra_volumes,model_aliases=self.model_aliases,time_depth_relations=self.time_depth_relations,well_seismic=self.well_seismic_state,
+                    seismic_time_depth_id=self.w.seismic_time_depth_choice.currentData() or '',
                     well_model=self.w.bundle_path.text().strip(),seismic_model=self.w.seismic_bundle.text().strip(),
-                    refit_cv=self.w.refit_cv.text().strip(),map=map_state)
+                    refit_cv=self.w.refit_cv.text().strip(),map=map_state,plane_attributes=self.plane_attributes,section_views=self.section_views,plane_map_views=self.workspace.plane_map_states())
 
     def persist_workspace(self):
         """Persist completed artifacts without collecting partially edited parameters."""
@@ -370,6 +510,7 @@ class WorkstationShell:
         cfg.setdefault('project_data',{})['pressure_result']=self.w.pressure_result.text().strip()
         cfg['project_data']['wells']=deepcopy(self.w.library.wells)
         cfg['project_data']['well_assets']=deepcopy(self.w.catalog.assets)
+        cfg['project_data']['horizons']=deepcopy(self.w.catalog.horizons)
         cfg['rock_physics']=self.w.rock_physics.collect_state()
         cfg['traditional_prediction']=self.w.traditional.collect()
         temp=self.w.project.path.with_suffix('.yaml.tmp')
@@ -380,8 +521,9 @@ class WorkstationShell:
     def map_sources(self):
         w=self.w;headers={key:edit.value() for key,edit in w.header_edits.items()}
         sources=[]
+        confirmed=w.geometry_confirmed_signature is not None and w.geometry_confirmed_signature==w.geometry_config()[1]
         for name,edit,unit in [('密度',w.den_path,w.den_unit.currentText()),('波阻抗',w.ip_path,w.ip_unit.currentText())]:
-            if edit.text().strip():sources.append(dict(label=name+' · '+Path(edit.text().strip()).name,path=str(w.project.resolve(edit.text().strip())),unit=unit,positive_only=True))
+            if confirmed and edit.text().strip():sources.append(dict(label=name+' · '+Path(edit.text().strip()).name,path=str(w.project.resolve(edit.text().strip())),unit=unit,positive_only=True))
         sources.extend(dict(item,path=str(w.project.resolve(item['path']))) for item in self.extra_volumes)
         for result in self.results:
             if result['artifact'] in ('seismic_volume','seismic_trial'):
@@ -443,8 +585,16 @@ class WorkstationShell:
         dialog=SeismicImportDialog(self.w,self.w.project.resolve(entry['path']),initial)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             entry.update(dialog.values())
+            self.w.invalidate_seismic_geometry()
             self.refresh_tree()
+            for kind,edit in (('density',self.w.den_path),('impedance',self.w.ip_path)):
+                if edit.text().strip() and self.w.project.resolve(edit.text())==self.w.project.resolve(entry['path']):self.w.use_project_seismic_input(kind)
             self.persist_workspace()
+
+    def assign_prediction_source(self,kind,path):
+        self.w.refresh_project_seismic_inputs();choice=self.w.project_seismic_choices[kind]
+        index=choice.findData(str(self.w.project.resolve(path)))
+        if index>=0:choice.setCurrentIndex(index);self.w.use_project_seismic_input(kind);self.show_page(5)
 
     def import_seismic(self):
         paths,_=QFileDialog.getOpenFileNames(self.w,'导入地震体用于底图与剖面',str(self.w.project.path.parent),'SEG-Y (*.sgy *.segy);;所有文件 (*)')
@@ -475,22 +625,29 @@ class WorkstationShell:
 
     def entries(self):
         w=self.w
-        groups={key:[] for key in ('井','地震输入','时深关系','层位','模型','预测与验证成果')}
+        groups={key:[] for key in ('井','地震输入','时深关系','层位','平面属性','绘图视图','模型','预测与验证成果')}
         table=w.td_method.currentText()=='table';unit=w.td_unit.currentText();depth=w.td_depth_unit.currentText();convention='双程' if w.td_convention.currentText()=='twt' else '单程'
         path=w.td_file.text().strip() if table else ''
         label=('表：'+(Path(path).name if path else '未选择文件')) if table else f'公式（{unit} → {depth}）'
         details=(str(w.project.resolve(path)) if path else '未选择时深表') if table else '公式系数（常数、一次、二次、三次）：'+w.coefficients.text()
         details+=f'\n时间：{unit}，{convention}；输出深度：{depth}'
-        groups['时深关系'].append((label,dict(page=2,time_depth=True,path=path,details=details)))
+        from .project_removal import same_relation
+        try:
+            current=dict(method=w.td_method.currentText(),coefficients=[float(v.strip()) for v in w.coefficients.text().replace('，',',').split(',') if v.strip()],table_file=path,time_unit=unit,depth_unit=depth,time_convention=w.td_convention.currentText())
+            saved=any(same_relation(current,e['config'],lambda p:str(w.project.resolve(p))) for e in self.time_depth_relations)
+        except ValueError:saved=False
+        if (path if table else w.coefficients.text().strip()) and not saved:
+            groups['时深关系'].append(('当前编辑 · '+label,dict(page=2,time_depth=True,path=path,details=details)))
         for entry in self.time_depth_relations:
             cfg=entry['config'];details=cfg.get('table_file','公式系数：'+str(cfg.get('coefficients',[])))
-            groups['时深关系'].append(('已加载 · '+entry['name'],dict(page=2,time_depth=True,relation_id=entry['id'],path=cfg.get('table_file',''),details=details)))
+            selected=w.seismic_time_depth_choice.currentData()==entry['id']
+            groups['时深关系'].append((('地震预测已选 · ' if selected else '已加载 · ')+entry['name'],dict(page=2,time_depth=True,relation_id=entry['id'],path=cfg.get('table_file',''),details=details)))
         for well in w.library.wells:
             children=[]
             entry=next((r for r in self.time_depth_relations if r['id']==well.get('time_depth_id')),None)
             if entry:children.append(('时深关系 · '+entry['name'],dict(well=well['name'],well_time_depth=True,page=0)))
             for curve in well['curves']:
-                label=curve['name']+(' · 实测点' if curve.get('role')=='measurement' else '')
+                label=curve['name']+(' · 实测点' if curve.get('role')=='measurement' else ' · 时间域' if curve.get('axis_domain')=='time' else '')
                 children.append((label,dict(page=0,well=well['name'],curve=curve['name'],path=curve['path'])))
             for index,asset in enumerate(w.catalog.assets):
                 if well['name'] not in asset.get('wells',[asset.get('well_name','')]):continue
@@ -501,6 +658,9 @@ class WorkstationShell:
             if edit.text().strip():groups['地震输入'].append((name+' · '+Path(edit.text()).name,dict(path=edit.text().strip(),seismic_source=True)))
         for item in self.extra_volumes:
             groups['地震输入'].append((item['label'],dict(path=item['path'],seismic_source=True,extra_volume=True)))
+        for plane in self.plane_attributes:groups['平面属性'].append((plane['name']+' ['+plane.get('unit','')+']',dict(plane_attribute=plane['id'],path=plane['path'])))
+        for section in self.section_views:groups['绘图视图'].append(('剖面 · '+section['name']+' · '+Path(section['source']).name,dict(section_view=section['id'],path=section['source'])))
+        for ident,(sub,_) in self.workspace.plane_maps.items():groups['绘图视图'].append((sub.windowTitle(),dict(plane_map_view=ident)))
         loaded_sources={str(Path(entry['source']).resolve()) for entry in w.slices.horizon_entries.values()}
         for i,cfg in enumerate(w.catalog.horizons):
             if str(w.project.resolve(cfg['path'])) not in loaded_sources:groups['层位'].append((cfg.get('display_name',Path(cfg['path']).name),dict(page=0,tab=2,path=cfg['path'],horizon=i)))
@@ -521,6 +681,9 @@ class WorkstationShell:
 
     def refresh_tree(self):
         self.refresh_model_choices()
+        self.w.refresh_project_seismic_inputs()
+        self.w.update_project_seismic_summary()
+        self.w.refresh_seismic_time_depth_choices()
         self.refresh_map_sources()
         groups=self.entries();signature=json.dumps(groups,ensure_ascii=False,sort_keys=True)
         if signature==self.signature:return
@@ -535,7 +698,7 @@ class WorkstationShell:
             for i in range(node.childCount()):remember(node.child(i))
         for i in range(self.tree.topLevelItemCount()):remember(self.tree.topLevelItem(i))
         self.tree.clear()
-        routes={'井':(0,None),'地震输入':(0,1),'时深关系':(2,None),'层位':(0,2),'模型':(1,None),'预测与验证成果':(4,None)}
+        routes={'井':(0,None),'地震输入':(0,1),'时深关系':(2,None),'层位':(0,2),'平面属性':(0,None),'绘图视图':(0,None),'模型':(1,None),'预测与验证成果':(4,None)}
         def append(parent,label,record):
             children=record.get('children',[]);data={key:value for key,value in record.items() if key!='children'}
             child=QTreeWidgetItem([label]);child.setData(0,Qt.ItemDataRole.UserRole,data);child.setToolTip(0,record.get('details',record.get('path','')));parent.addChild(child)
@@ -553,6 +716,12 @@ class WorkstationShell:
 
     def open_item(self,item,*_):
         record=item.data(0,Qt.ItemDataRole.UserRole) or {}
+        if record.get('plane_attribute'):self.show_plane(record);return
+        if record.get('section_view'):self.open_section_view(record);return
+        if record.get('plane_map_view'):
+            entry=self.workspace.plane_maps.get(record['plane_map_view'])
+            if entry:entry[0].show();self.workspace.area.setActiveSubWindow(entry[0])
+            return
         if record.get('relation_id'):self.open_saved_time_depth(record['relation_id']);return
         if record.get('well_time_depth'):self.apply_well_time_depth(record['well']);return
         if record.get('result')=='rock_physics':
@@ -602,12 +771,22 @@ class WorkstationShell:
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def build_context_menu(self,menu,record,item=None):
+        if record.get('group')=='平面属性':
+            menu.addAction('提取平面属性…',self.open_plane_extraction);menu.addAction('加载已有平面成果…',self.import_planes)
+        if record.get('plane_attribute'):
+            menu.addAction('显示到底图',lambda:self.show_plane(record));menu.addAction('重命名…',lambda:self.rename_plane(record))
+            menu.addAction('在新底图窗口显示',lambda:self.show_plane(record,new_window=True))
+            menu.addAction('查看提取参数',lambda:self.plane_properties(record))
+            menu.addAction('导出平面数据 CSV…',lambda:self.export_plane(record))
+        if record.get('section_view'):menu.addAction('打开剖面视图',lambda:self.open_section_view(record))
         well=record.get('well','')
         time_depth=record.get('group')=='时深关系' or record.get('time_depth')
         if time_depth:
             action=menu.addAction('加载时深关系…',self.load_time_depth);action.setEnabled(self.w.process is None)
             menu.addAction('设置转换公式…',lambda:self.open_time_depth('polynomial'))
             menu.addAction('查看 / 修改参数…',lambda:self.open_saved_time_depth(record['relation_id']) if record.get('relation_id') else self.open_time_depth())
+            if record.get('relation_id'):
+                menu.addAction('用于地震预测',lambda:(self.w.seismic_time_depth_choice.setCurrentIndex(self.w.seismic_time_depth_choice.findData(record['relation_id'])),self.show_page(5)))
         if 'curve' in record:
             curves=[dict(selected.data(0,Qt.ItemDataRole.UserRole)) for selected in self.tree.selectedItems() if 'curve' in (selected.data(0,Qt.ItemDataRole.UserRole) or {})]
             if len(curves)>1:
@@ -623,6 +802,7 @@ class WorkstationShell:
             menu.addAction('导入实测压力点…',lambda:self.w.library.import_files(well=well,measured=True))
             menu.addAction('导入井口坐标…',lambda:self.w.library.import_spatial('coordinates',well))
             menu.addAction('导入井轨迹…',lambda:self.w.library.import_spatial('trajectory',well))
+            menu.addAction('提取井旁地震道…',lambda:self.open_well_extraction(well))
             if well:
                 menu.addAction('应用时深关系…',lambda:self.apply_well_time_depth(well))
                 menu.addAction('井震曲线对比…',lambda:self.open_well_seismic(well))
@@ -634,16 +814,20 @@ class WorkstationShell:
             menu.addAction('导入地震体 SEG-Y…',self.import_seismic)
             menu.addAction('预测属性与道头设置…',lambda:self.show_page(0,1))
         if record.get('seismic_source'):
+            menu.addAction('提取平面属性…',lambda:self.open_plane_extraction(record['path']))
             menu.addAction('显示底图 / 拉剖面',lambda:self.open_map_source(record['path']))
             menu.addAction('地震属性与道头设置…',lambda:self.edit_seismic_source(record))
+            for kind,title in (('density','用作预测密度体'),('impedance','用作预测波阻抗体')):
+                menu.addAction(title,lambda k=kind,p=record['path']:self.assign_prediction_source(k,p))
         if record.get('result') in ('seismic_volume','seismic_trial'):
+            menu.addAction('提取平面属性…',lambda:self.open_plane_extraction(record['path']))
             menu.addAction('显示底图 / 拉剖面',lambda:self.open_map_source(record['path']))
             menu.addAction('层位切片与井震对比…',lambda:self.open_pressure_tools(record['path']))
         if record.get('group')=='层位':menu.addAction('导入层位…',self.w.catalog.add_horizon)
         if 'layer' in record or 'horizon' in record:
             menu.addAction('空间插值…',lambda:self.interpolate_horizon_object(record))
             report_path=self.w.slices.horizon_entries.get(record.get('layer'),{}).get('interpolation_report','')
-            if 'horizon' in record:report_path=self.w.catalog.horizons[record['horizon']].get('interpolation_report','')
+            if 'horizon' in record and 0<=record['horizon']<len(self.w.catalog.horizons):report_path=self.w.catalog.horizons[record['horizon']].get('interpolation_report','')
             if report_path:menu.addAction('查看插值报告',lambda path=report_path:self.show_horizon_interpolation_report(path))
         if item is not None and not time_depth:menu.addAction('打开 / 管理',lambda:self.open_item(item))
         if record.get('path'):
@@ -655,9 +839,14 @@ class WorkstationShell:
             menu.addAction('用于井预测',lambda:self.select_model(record['path'],3))
             menu.addAction('用于地震预测',lambda:self.select_model(record['path'],5))
             menu.addAction('查看训练图表',lambda:self.open_model_charts(record['path']))
-        if 'curve' in record:menu.addAction('曲线属性',lambda:self.curve_properties(record))
-        if any(key in record for key in ('batch','asset','horizon','layer','well','extra_volume')):
-            menu.addAction('移除引用（保留原始文件）',lambda:self.remove_reference(record))
+        if 'curve' in record:
+            menu.addAction('曲线属性',lambda:self.curve_properties(record))
+            ref=next((c for w in self.w.library.wells if w['name']==well for c in w['curves'] if c['name']==record['curve']),{})
+            if ref.get('method')=='well_seismic':menu.addAction('重命名井旁曲线…',lambda:self.rename_extracted_curve(record))
+        from .project_removal import removable
+        if removable(record):
+            text='解除时深关系关联' if record.get('well_time_depth') else '移除引用（保留原始文件）'
+            action=menu.addAction(text,lambda:self.remove_reference(record));action.setEnabled(self.w.process is None)
 
     def open_model_charts(self,path):
         try:self.w.charts.load_directory(self.w.project.resolve(path));self.show_page(4)
@@ -739,6 +928,26 @@ class WorkstationShell:
             QMessageBox.information(self.w,'层位空间插值报告','\n'.join(lines))
         except Exception as exc:QMessageBox.warning(self.w,'无法读取插值报告',str(exc))
 
+    def rename_extracted_curve(self,record):
+        from copy import deepcopy
+        from .config import RESERVED_FEATURES
+        well=next((w for w in self.w.library.wells if w['name']==record['well']),None)
+        if well is None:return
+        ref=next((c for c in well['curves'] if c['name']==record['curve']),None)
+        if ref is None or ref.get('method')!='well_seismic':return
+        name,ok=QInputDialog.getText(self.w,'重命名井旁曲线','曲线名称',text=ref['name']);name=name.strip()
+        if not ok or name==ref['name']:return
+        if not name or name in RESERVED_FEATURES or name=='Depth' or any(c['name']==name for c in well['curves']):
+            QMessageBox.information(self.w,'名称不可用','名称不能为空、重复或使用系统保留名称。');return
+        old=deepcopy(self.w.library.wells);state=deepcopy(self.well_seismic_state);previous=ref['name'];ref['name']=name
+        prefs=self.well_seismic_state.get('wells',{}).get(well['name'],{})
+        prefs['curves']=[name if n==previous else n for n in prefs.get('curves',[])]
+        for source in prefs.get('sources',{}).values():
+            if source.get('pair')==previous:source['pair']=name
+        try:self.persist_workspace();self.w.library.refresh()
+        except Exception as exc:
+            self.w.library.wells=old;self.well_seismic_state=state;self.w.library.refresh();QMessageBox.warning(self.w,'重命名未保存',str(exc))
+
     def curve_properties(self,record):
         well=next((well for well in self.w.library.wells if well['name']==record['well']),None)
         if well is None:return
@@ -748,34 +957,32 @@ class WorkstationShell:
         QMessageBox.information(self.w,'井曲线属性','\n'.join(lines))
 
     def remove_reference(self,record):
+        from .project_removal import removable,snapshot,plan_removal,apply_removal
+        from .config import Project
+        import yaml
         w=self.w
-        if record.get('extra_volume'):
-            self.extra_volumes=[item for item in self.extra_volumes if item['path']!=record['path']]
-        elif 'batch' in record:
-            panel={'训练井文件':w.train_files,'预测井文件':w.well_prediction.log_files,'实测压力点':w.well_prediction.point_files}[record['batch']]
-            for i,path in enumerate(panel.all_files()):
-                if path==record['path']:panel.list.setCurrentRow(i);panel.remove();break
-        elif 'asset' in record:
-            asset=w.catalog.assets[record['asset']]
-            if record.get('well') and len(asset.get('wells',[]))>1:
-                asset.setdefault('excluded_wells',[]).append(record['well']);asset['wells']=[name for name in asset['wells'] if name!=record['well']]
-            else:w.catalog.assets.pop(record['asset'])
-            w.catalog.refresh()
-        elif 'horizon' in record:
-            w.catalog.horizons.pop(record['horizon']);w.catalog.refresh()
-        elif 'layer' in record:
-            w.slices.horizon_entries.pop(record['layer'],None)
-            if w.slices.horizon_entries:w.slices.rebuild_horizon_controls();w.slices.redraw()
-            else:w.slices.clear_horizon()
-        elif 'well' in record:
-            if 'curve' in record:
-                for well in w.library.wells:
-                    if well['name']==record['well']:well['curves']=[c for c in well['curves'] if c['name']!=record['curve']]
-            else:
-                w.library.wells=[well for well in w.library.wells if well['name']!=record['well']]
-                w.catalog.assets=[a for a in w.catalog.assets if a.get('well_name')!=record['well']]
-                for asset in w.catalog.assets:
-                    if record['well'] in asset.get('wells',[]):
-                        asset.setdefault('excluded_wells',[]).append(record['well']);asset['wells'].remove(record['well'])
-            w.library.refresh()
-        self.refresh_tree()
+        if not removable(record):return
+        importing=any(getattr(panel,'worker',None) is not None for panel in (w.train_files,w.well_prediction.log_files,w.well_prediction.point_files))
+        if w.process is not None or w.library.worker is not None or w.rock_physics.process is not None or importing:
+            QMessageBox.information(w,'正在运行任务','请等待当前计算/导入完成，或先取消任务后再移除对象。');return
+        if ('layer' in record or 'horizon' in record) and (w.slices.horizon_import_ids or w.slices.interpolation_ids):
+            QMessageBox.information(w,'正在加载层位','请等待层位加载或插值结束后再移除。');return
+        try:
+            cfg,effects=plan_removal(snapshot(self),record,w.slices.horizon_entries)
+            name=record.get('curve') or record.get('path') or record.get('well') or record.get('relation_id') or '当前时深设置'
+            if record.get('plane_attribute'):name=next((r['name'] for r in self.plane_attributes if r['id']==record['plane_attribute']),name)
+            elif record.get('section_view'):name=next((r['name'] for r in self.section_views if r['id']==record['section_view']),name)
+            elif record.get('relation_id'):name=next((e['name'] for e in self.time_depth_relations if e['id']==record['relation_id']),name)
+            elif record.get('well_time_depth'):name=record['well']+' 的时深关系关联'
+            elif record.get('curve'):name=record['well']+' / '+record['curve']
+            elif 'layer' in record:name='层位 '+w.slices.horizon_entries[record['layer']]['label']
+            message='从项目移除以下对象？\n'+str(name)+'\n\n'+('\n'.join(effects['messages'])+'\n\n' if effects['messages'] else '')+'磁盘上的原始数据、模型和历史成果文件均保留。历史预测记录中的参数快照不变。'
+            if QMessageBox.question(w,'移除项目引用',message,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            temp=w.project.path.with_suffix('.yaml.tmp')
+            temp.write_text(yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False),encoding='utf-8');temp.replace(w.project.path)
+        except Exception as exc:QMessageBox.warning(w,'引用未移除',str(exc));return
+        w.settings=cfg;w.project=Project(w.project.path,cfg)
+        try:apply_removal(self,cfg,effects)
+        except Exception as exc:
+            QMessageBox.warning(w,'项目已保存，界面刷新失败','引用已从项目移除。请重新打开项目刷新界面。\n'+str(exc));return
+        w.status.setText('引用已移除并保存；原始文件保留。')

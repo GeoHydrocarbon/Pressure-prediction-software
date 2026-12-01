@@ -58,7 +58,8 @@ class SlicePanel(QWidget):
         volume_layout.addWidget(QLabel('压力成果'));self.result_dir=QLineEdit();volume_layout.addWidget(self.result_dir)
         paths = QHBoxLayout();paths.setProperty('keepHorizontal',True)
         choose = QPushButton('选择成果…'); choose.clicked.connect(self.choose_result); paths.addWidget(choose)
-        self.load_button = QPushButton('载入切片'); self.load_button.clicked.connect(self.load_result); paths.addWidget(self.load_button)
+        self.load_button = QPushButton('打开切片'); self.load_button.clicked.connect(self.load_result); paths.addWidget(self.load_button)
+        self.verify_button = QPushButton('重新完整校验');self.verify_button.clicked.connect(lambda:self.load_result(force=True));paths.addWidget(self.verify_button)
         volume_layout.addLayout(paths)
         fields=QFormLayout();self.mode=QComboBox();self.mode.addItems(['Inline 剖面','Crossline 剖面','水平时间切片','沿层位压力切片']);fields.addRow('切片方向',self.mode)
         self.position_group=QWidget();position_layout=QHBoxLayout(self.position_group);position_layout.setContentsMargins(0,0,0,0);position_layout.setProperty('keepHorizontal',True)
@@ -90,7 +91,7 @@ class SlicePanel(QWidget):
         self.layer_width=QDoubleSpinBox();self.layer_width.setRange(.2,12);self.layer_width.setDecimals(1);self.layer_width.setValue(1.6);layer_actions.addWidget(self.layer_width)
         remove=QPushButton('移除所选层位');remove.clicked.connect(self.remove_selected_horizon);layer_actions.addWidget(remove)
         report = QPushButton("导出匹配报告"); report.clicked.connect(self.export_horizon_report); layer_actions.addWidget(report)
-        clear = QPushButton("清除全部层位"); clear.clicked.connect(self.clear_horizon); layer_actions.addWidget(clear)
+        clear = QPushButton("清空当前层位显示"); clear.clicked.connect(self.clear_horizon); layer_actions.addWidget(clear)
         layer_actions.addStretch();layer_layout.addLayout(horizon_row)
         layer_layout.addWidget(QLabel('剖面显示层位（勾选多层；选中一项后设置颜色和线宽）'))
         layer_layout.addWidget(self.horizon_list);layer_layout.addLayout(layer_actions);layer_layout.addWidget(self.sampling_note)
@@ -148,10 +149,18 @@ class SlicePanel(QWidget):
         path = QFileDialog.getExistingDirectory(self, "选择地震预测成果目录")
         if path: self.result_dir.setText(path)
 
-    def load_result(self):
+    def load_result(self, *_, force=False):
         if not self.result_dir.text().strip():
             QMessageBox.information(self, "选择成果", "请先选择已完成的地震成果目录。"); return
-        self.start_task("prepare-seismic-view", ["--result", self.result_dir.text().strip()])
+        folder=Path(self.result_dir.text().strip()).resolve()
+        if not force and self.remote and self.view is not None and self.view.path.parent==folder and self.reader_process is not None and self.reader_process.state()!=QProcess.ProcessState.NotRunning:
+            try:
+                from .volume_reader import require_fresh
+                require_fresh(self.view.path)
+                self.context.setText(self.base_context+' · 已复用当前读取窗口')
+                return
+            except (ValueError,OSError,KeyError):pass
+        self.start_task("prepare-seismic-view", ["--result", str(folder)]+(['--force'] if force else []))
 
     def load_cache(self, path):
         self.shutdown(); self.remote = False; self.position.show(); self.remote_position.hide()
@@ -415,6 +424,7 @@ class SlicePanel(QWidget):
     def remove_selected_horizon(self):
         item=self.horizon_list.currentItem()
         if item:
+            if getattr(self,'layer_remove_callback',None):self.layer_remove_callback(item.data(Qt.ItemDataRole.UserRole));return
             self.horizon_entries.pop(item.data(Qt.ItemDataRole.UserRole),None)
             if not self.horizon_entries:self.clear_horizon();return
             self.rebuild_horizon_controls();self.redraw()

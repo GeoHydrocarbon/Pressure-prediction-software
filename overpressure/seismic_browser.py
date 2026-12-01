@@ -5,9 +5,9 @@ from scipy.spatial import cKDTree
 
 from .seismic_view import Slice
 from .volume_reader import MAX_DISPLAY_CELLS, sample_grid, scaled_coordinates, stamp
+from .segy_limits import MAX_TRACES,validate_trace_shape,duplicate_pair_count,SeismicCheckError
 
 
-MAX_TRACES = 2_000_000
 MAX_MAP_POINTS = 50_000
 
 
@@ -32,6 +32,7 @@ class SeismicDataset:
         self.config = dict(config)
         self.result_reader = None
         self.source = Path(config['path']).resolve()
+        initial_stamp = stamp(self.source / 'pressure.sgy' if self.source.is_dir() else self.source)
         self.label = config.get('label') or self.source.stem
         self.unit = config.get('unit', '')
         self.result = self.source.is_dir()
@@ -53,41 +54,61 @@ class SeismicDataset:
             else:
                 self.handle = segyio.open(str(self.source), 'r', ignore_geometry=True)
                 f = self.handle
-                if not 1 <= f.tracecount <= MAX_TRACES or len(f.samples) < 2:
-                    raise ValueError('浏览支持 1～200 万道，每道至少两个采样点')
+                validate_trace_shape(f.tracecount,len(f.samples))
+                from .seismic_index_cache import load as load_geometry
+                cached = load_geometry(self)
+                if cached:
+                    self._finish_geometry(self.coordinate_units)
+                    if self.signature != initial_stamp:raise ValueError('读取期间地震文件发生变化，请重新载入')
+                    return
                 fields = config['headers']
-                self.inline = np.asarray(f.attributes(fields['inline'])[:]).astype(np.int64)
-                self.crossline = np.asarray(f.attributes(fields['crossline'])[:]).astype(np.int64)
-                if len(np.unique(np.column_stack((self.inline, self.crossline)), axis=0)) != f.tracecount:
-                    raise ValueError('Inline / Crossline 存在重复位置，请在地震属性中核对道头')
+                self.inline = np.asarray(f.attributes(fields['inline'])[:],dtype=np.int32)
+                self.crossline = np.asarray(f.attributes(fields['crossline'])[:],dtype=np.int32)
+                duplicates=duplicate_pair_count(self.inline,self.crossline)
+                self.header_summary=dict(traces=f.tracecount,samples=len(f.samples),inline=[int(self.inline.min()),int(self.inline.max())],
+                    crossline=[int(self.crossline.min()),int(self.crossline.max())],duplicate_pairs=duplicates)
+                if duplicates:
+                    raise SeismicCheckError('Inline / Crossline 存在重复位置','headers','请核对 Inline/Crossline 起始字节，或选择相符的预设后重新预检。')
                 self.ns = len(f.samples)
                 interval_us = int(f.bin[segyio.BinField.Interval])
                 if interval_us <= 0 or np.any(np.asarray(f.attributes(117)[:]) != interval_us) or np.any(np.asarray(f.attributes(115)[:]) != self.ns):
-                    raise ValueError('道采样间隔或采样点数不统一，请先整理 SEG-Y')
+                    raise SeismicCheckError('道采样间隔或采样点数不统一','sampling','请核对采样信息并整理 SEG-Y，统一各道的采样间隔和点数。')
                 self.interval_ms = interval_us / 1000.
                 delay = np.asarray(f.attributes(109)[:], dtype=float)
                 self.t0_ms = float(delay.min())
                 offsets = (delay - self.t0_ms) / self.interval_ms
                 if not np.allclose(offsets, np.round(offsets), atol=1e-7, rtol=0):
-                    raise ValueError('各道起始时间不能对齐共同时间网格')
+                    raise SeismicCheckError('各道起始时间不能对齐共同时间网格','sampling','请整理道起始时间，使其能对齐相同采样网格。')
                 self.offsets = np.round(offsets).astype(np.int64)
                 self.nt = int(self.offsets.max()) + self.ns
                 scalar = np.asarray(f.attributes(fields.get('coordinate_scalar', 71))[:])
                 self.x = scaled_coordinates(f.attributes(fields.get('x', 181))[:], scalar)
                 self.y = scaled_coordinates(f.attributes(fields.get('y', 185))[:], scalar)
                 coordinate_units = np.asarray(f.attributes(fields.get('coordinate_units', 89))[:])
+            self.coordinate_units = coordinate_units
             if self.nt > 1_000_000:
-                raise ValueError('共同时间轴超过 100 万个采样点，请先整理起始时间')
+                raise SeismicCheckError('共同时间轴超过 100 万个采样点','capacity','请检查各道起始时间，或裁剪时间范围后导入。')
             self.xy_available = (self.x is not None and self.y is not None and
                                  np.isfinite(self.x).all() and np.isfinite(self.y).all() and
                                  (np.ptp(self.x) > 0 or np.ptp(self.y) > 0) and
                                  (coordinate_units is None or np.isin(coordinate_units, [0, 1]).all()))
             self.file_path = self.source / 'pressure.sgy' if self.result else self.source
             self.signature = stamp(self.file_path)
+            if self.signature != initial_stamp:raise ValueError('读取期间地震文件发生变化，请重新载入')
             self.map_indices = np.linspace(0, len(self.inline) - 1, min(MAX_MAP_POINTS, len(self.inline)), dtype=int)
-        except BaseException:
+            self.geometry_cache_hit = False
+            if not self.result:
+                from .seismic_index_cache import save as save_geometry
+                save_geometry(self)
+        except BaseException as exc:
+            if isinstance(exc,SeismicCheckError):exc.details.update(getattr(self,'header_summary',{}))
             self.close()
             raise
+
+    def _finish_geometry(self, coordinate_units):
+        self.file_path = self.source
+        self.signature = stamp(self.file_path)
+        self.map_indices = np.linspace(0, len(self.inline)-1, min(MAX_MAP_POINTS, len(self.inline)), dtype=int)
 
     def close(self):
         if self.result_reader is not None:
@@ -96,6 +117,11 @@ class SeismicDataset:
         elif self.handle is not None:
             self.handle.close()
         self.handle = None
+        self._trees.clear()
+        for field in ('inline','crossline','offsets','x','y','coordinate_units'):
+            value=getattr(self,field,None)
+            if isinstance(value,np.memmap):
+                value._mmap.close();setattr(self,field,np.array([],dtype=value.dtype))
 
     def check_fresh(self):
         if stamp(self.file_path) != self.signature:
@@ -104,33 +130,35 @@ class SeismicDataset:
             from .volume_reader import require_fresh
             require_fresh(self.result_reader.index.path)
 
-    def coordinates(self, mode):
+    def coordinates(self, mode, rows=None):
+        rows=slice(None) if rows is None else rows
         if mode == 'xy':
             if not self.xy_available:
                 raise ValueError('没有可用的平面 XY 坐标，请使用线号底图')
-            return np.column_stack((self.x, self.y))
+            return np.column_stack((self.x[rows], self.y[rows]))
         if mode != 'lines':
             raise ValueError('底图坐标必须为 xy 或 lines')
-        return np.column_stack((self.crossline, self.inline)).astype(float)
+        return np.column_stack((self.crossline[rows], self.inline[rows])).astype(float)
 
     def tree(self, mode):
         if mode not in self._trees:
-            tree = cKDTree(self.coordinates(mode))
+            points=self.coordinates(mode);tree = cKDTree(points)
             selected = self.map_indices[:5000]
-            nearest = tree.query(self.coordinates(mode)[selected], k=min(2, len(self.inline)))[0]
+            nearest = tree.query(points[selected], k=min(2, len(self.inline)))[0]
             steps = nearest[:, 1] if nearest.ndim == 2 else np.array([1.])
             steps = steps[np.isfinite(steps) & (steps > 0)]
             self._trees[mode] = tree, float(np.median(steps)) if len(steps) else 1.
         return self._trees[mode]
 
     def metadata(self):
+        from .plane_attribute import spatial_signature
         return dict(path=str(self.source), label=self.label, unit=self.unit, result=self.result,
                     traces=len(self.inline), samples=self.ns, xy_available=bool(self.xy_available),
                     inline_range=[int(self.inline.min()), int(self.inline.max())],
                     crossline_range=[int(self.crossline.min()), int(self.crossline.max())],
                     time_range=[self.t0_ms, self.t0_ms + (self.nt - 1) * self.interval_ms],
                     interval_ms=self.interval_ms, map_points=len(self.map_indices),
-                    time_convention=self.config.get('time_convention', 'twt'))
+                    time_convention=self.config.get('time_convention', 'twt'),geometry_cache_hit=getattr(self,'geometry_cache_hit',False),spatial_signature=spatial_signature(self),stamp=self.signature)
 
     def well_context(self):
         if not hasattr(self,'_well_context'):
@@ -174,13 +202,12 @@ class SeismicDataset:
 
     def section(self, mode, *, coordinate_mode='lines', position=None, vertices=None, overlay_curves=None):
         self.check_fresh()
-        coords = self.coordinates(coordinate_mode)
         if mode in ('inline', 'crossline'):
             if position is None or not np.isfinite(position):
                 raise ValueError('请选择剖面位置')
             fixed, variable = (self.inline, self.crossline) if mode == 'inline' else (self.crossline, self.inline)
             available = np.unique(fixed)
-            value = int(available[np.argmin(np.abs(available - position))])
+            value = int(available[np.argmin(np.abs(available.astype(np.float64) - float(position)))])
             selected = np.flatnonzero(fixed == value)
             selected = selected[np.argsort(variable[selected])]
             low, high = int(variable[selected].min()), int(variable[selected].max())
@@ -191,7 +218,7 @@ class SeismicDataset:
             rows = np.full(len(axis), -1, dtype=int)
             aligned = (variable[selected] - low) % sx == 0
             rows[(variable[selected[aligned]] - low) // sx] = selected[aligned]
-            line = coords[selected]
+            line = self.coordinates(coordinate_mode,selected)
             # Simplify only the displayed location line; sampled rows keep actual geometry.
             overlay_rows=np.linspace(0,len(line)-1,min(256,len(line)),dtype=int)
             line = line[overlay_rows]

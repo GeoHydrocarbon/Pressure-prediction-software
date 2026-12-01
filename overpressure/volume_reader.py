@@ -9,6 +9,7 @@ import numpy as np
 
 from .jobs import check_cancel, checked_sha256, emit, save_json
 from .seismic_view import Slice
+from .segy_limits import validate_trace_shape,duplicate_pair_count
 
 
 MAX_DISPLAY_CELLS = 500_000
@@ -19,9 +20,18 @@ def stamp(path):
     return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
-def prepare_index(result_folder, cancel_file=None):
+def prepare_index(result_folder, cancel_file=None, *, force=False):
     import segyio
     folder = Path(result_folder).resolve(); report_path = folder / "result.json"
+    target = folder / 'volume_index.npz'
+    if not force and target.is_file():
+        try:
+            check_cancel(cancel_file)
+            VolumeIndex.load(target)
+            emit('stage', message='成果未变化，复用已校验的切片索引')
+            return target
+        except (ValueError, OSError, KeyError, EOFError):
+            pass
     report = json.loads(report_path.read_text(encoding="utf-8"))
     if report.get("status") != "completed" or report.get("round_trip_verified") is not True:
         raise ValueError("仅能浏览已完成且通过重读校验的预测成果")
@@ -34,11 +44,12 @@ def prepare_index(result_folder, cancel_file=None):
         hashes[key] = checked_sha256(path, cancel_file)
         if report.get(f"{key}_sha256") and hashes[key] != report[f"{key}_sha256"]:
             raise ValueError("成果文件校验失败，文件可能已被修改")
-    fields = {**report["project"]["seismic"]["header_fields"], "delay_ms": 109, "interval_us": 117, "sample_count": 115}
+    from .seismic_headers import input_headers
+    fields = {**input_headers(report['project']['seismic'],'density'), "delay_ms": 109, "interval_us": 117, "sample_count": 115}
     with ExitStack() as stack:
         pressure, mask = [stack.enter_context(segyio.open(str(paths[key]), "r", ignore_geometry=True)) for key in ("pressure", "validity")]
         n, ns = pressure.tracecount, len(pressure.samples)
-        if not 1 <= n <= 2_000_000 or ns < 2: raise ValueError("当前几何索引支持最多 200 万道且每道至少两个采样点")
+        validate_trace_shape(n,ns)
         if report.get("shape") != [n, ns] or mask.tracecount != n or len(mask.samples) != ns or any(int(f.format) != 5 for f in (pressure, mask)):
             raise ValueError("压力、掩码或记录的结构不一致")
         geometry = {}
@@ -50,8 +61,7 @@ def prepare_index(result_folder, cancel_file=None):
         dt_us = int(pressure.bin[segyio.BinField.Interval])
         if dt_us <= 0 or mask.bin[segyio.BinField.Interval] != dt_us or np.any(geometry["interval_us"] != dt_us) or np.any(geometry["sample_count"] != ns):
             raise ValueError("成果采样间隔或采样点数不一致")
-        pair = np.stack((geometry["inline"], geometry["crossline"]), axis=1)
-        if len(np.unique(pair, axis=0)) != n: raise ValueError("成果中存在重复 Inline/Crossline")
+        if duplicate_pair_count(geometry['inline'],geometry['crossline']): raise ValueError("成果中存在重复 Inline/Crossline")
         offsets = (geometry["delay_ms"] - geometry["delay_ms"].min()) * 1000. / dt_us
         if not np.allclose(offsets, np.round(offsets), atol=1e-7, rtol=0): raise ValueError("各道起始时间无法对齐共同采样网格")
         offsets = np.round(offsets).astype(np.int64); nt = ns + int(offsets.max())
@@ -154,7 +164,7 @@ class VolumeReader:
         try: self.mask = segyio.open(str(folder / "validity.sgy"), "r", ignore_geometry=True)
         except BaseException:
             self.pressure.close(); raise
-        self.last_request = {}
+        self.last_request = {"sample_values_read":0,"traces_read":0}
 
     def close(self):
         self.pressure.close(); self.mask.close()

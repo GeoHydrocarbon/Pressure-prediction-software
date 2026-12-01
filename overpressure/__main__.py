@@ -95,6 +95,7 @@ def main() -> int:
     view.add_argument("--project", default="project.yaml")
     view.add_argument("--result", required=True)
     view.add_argument("--cancel-file")
+    view.add_argument('--force', action='store_true', help='重新完整校验并建立切片索引')
     seismic = sub.add_parser("predict-seismic", help="自定义线号范围或全体 SEG-Y 压力预测")
     seismic.add_argument("--project", default="project.yaml")
     seismic.add_argument("--bundle", required=True)
@@ -120,7 +121,7 @@ def main() -> int:
             return 0 if report["status"] == "completed" else 1
         if args.command == "prepare-seismic-view":
             from .volume_reader import prepare_index
-            path = prepare_index(args.result, args.cancel_file)
+            path = prepare_index(args.result, args.cancel_file, force=args.force)
             print(json.dumps({"event": "completed", "artifact": "seismic_index", "path": str(path)}, ensure_ascii=False), flush=True)
             return 0
         if args.command in ('traditional-trend','traditional-predict'):

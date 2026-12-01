@@ -108,7 +108,7 @@ class WellLibrary:
         self.refresh(cfg['data'].get('development_wells',[]),cfg['data'].get('features',list(FEATURES)),cfg['data'].get('target_curve','Pp'))
     def refresh(self,selected=None,features=None,target=None):
         selected=self.checked(self.well_list) if selected is None else selected;features=self.checked(self.feature_list) if features is None else features;target=target or self.target.currentText() or 'Pp'
-        names=list(dict.fromkeys(c['name'] for well in self.wells for c in well['curves'] if c.get('role')!='measurement'))
+        names=list(dict.fromkeys(c['name'] for well in self.wells for c in well['curves'] if c.get('role')!='measurement' and c.get('axis_domain')!='time'))
         self.loading=True;self.well_list.clear();self.feature_list.clear();self.target.clear()
         well_names={well['name'] for well in self.wells}
         for name in dict.fromkeys([*selected,*[well['name'] for well in self.wells]]):
@@ -119,6 +119,7 @@ class WellLibrary:
             item=QListWidgetItem(name);item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable);item.setCheckState(Qt.CheckState.Checked if name in features else Qt.CheckState.Unchecked);self.feature_list.addItem(item)
         pressure_names=list(dict.fromkeys(c['name'] for well in self.wells for c in well['curves'] if c.get('role') not in ('measurement','derived') and c.get('unit') in UNITS['Pp']))
         self.target.addItems(pressure_names);self.target.setCurrentText(target)
+        if target not in pressure_names:self.target.setCurrentIndex(-1)
         self.target.setPlaceholderText('请先导入压力目标曲线（MPa / kPa / psi）')
         self.loading=False;self.training_card.setVisible(self.active)
         self.selection_changed()

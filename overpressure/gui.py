@@ -32,9 +32,11 @@ ROOT = user_data_root()
 from .ui_modules.training import TrainingModuleUI
 from .ui_modules.wells import WellModuleUI
 from .ui_modules.seismic import SeismicModuleUI
+from .seismic_time_depth import SeismicTimeDepthUI
+from .project_seismic_inputs import ProjectSeismicInputsUI
 
 
-class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
+class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDepthUI, ProjectSeismicInputsUI, QMainWindow):
     def __init__(self, project_path=None):
         super().__init__()
         self.project = load_project(project_path or default_project())
@@ -50,7 +52,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
         self.setWindowTitle(f"超压预测软件 · 开发版 {__version__}")
         self.resize(1140, 860)
         self.actions = []
-        self.geometry_process = None; self.geometry_signature = None; self.geometry_generation = 0
+        self.geometry_process = None; self.geometry_signature = None; self.geometry_generation = 0;self.geometry_confirmed_signature=None
         self.geometry_timer = QTimer(self); self.geometry_timer.setSingleShot(True); self.geometry_timer.setInterval(400)
         self.geometry_timer.timeout.connect(self.read_seismic_geometry)
         from .workstation import DocumentTabs, WorkstationShell
@@ -81,12 +83,15 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
         self.nav.currentRowChanged.connect(self.navigate_to_page)
         self.pages.currentChanged.connect(self.nav.setCurrentRow)
         self.shell = WorkstationShell(self)
+        self.slices.layer_remove_callback=lambda ident:self.shell.remove_reference(dict(layer=ident))
+        for edit in (self.coefficients,self.td_file):edit.textChanged.connect(self.time_depth_editor_changed)
+        for combo in (self.td_method,self.td_unit,self.td_convention,self.td_depth_unit):combo.currentIndexChanged.connect(self.time_depth_editor_changed)
         self.rock_physics.resultReady.connect(self.rock_physics_completed)
         self.nav.setCurrentRow(0)
         self.populate()
         for edit in (self.den_path,self.ip_path): edit.textChanged.connect(self.invalidate_seismic_geometry)
-        for key in ('inline','crossline'): self.header_edits[key].valueChanged.connect(self.invalidate_seismic_geometry)
-        self.nav.currentRowChanged.connect(lambda index: self.geometry_timer.start() if index in (0,5) else None)
+        for edit in self.header_edits.values(): edit.valueChanged.connect(self.invalidate_seismic_geometry)
+        self.seismic_convention.currentIndexChanged.connect(self.invalidate_seismic_geometry)
         self.invalidate_seismic_geometry()
         polish_layouts(self)
         self.screen_guard=WindowBoundsGuard(self)
@@ -198,8 +203,17 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
 
     def invalidate_seismic_geometry(self,*_):
         self.geometry_generation += 1; self.geometry_signature = None
-        self.set_geometry_text('正在更新输入文件的 Inline / Crossline 范围……')
-        self.geometry_timer.start()
+        self.geometry_confirmed_signature=None
+        self.geometry_timer.stop()
+        proc,self.geometry_process=self.geometry_process,None
+        if proc is not None:
+            proc.blockSignals(True)
+            if proc.state()!=QProcess.ProcessState.NotRunning:proc.kill();proc.waitForFinished(1000)
+            proc.deleteLater()
+        self.set_geometry_text('尚未读取或设置已改变。请先确认文件和道头设置，再点击“读取输入地震线号范围”。')
+
+    def refresh_seismic_geometry(self):
+        self.invalidate_seismic_geometry();self.read_seismic_geometry()
 
     def geometry_config(self):
         files={key:str(self.project.resolve(edit.text().strip())) for key,edit in [('density',self.den_path),('impedance',self.ip_path)] if edit.text().strip()}
@@ -209,13 +223,24 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
             try:
                 stat=Path(path).stat(); stamps.append((key,path,stat.st_size,stat.st_mtime_ns))
             except OSError: stamps.append((key,path,None,None))
-        return dict(files=files,headers=headers), (str(self.project.path),tuple(stamps),tuple(headers.values()))
+        mappings={key:dict(self.project_seismic_entry(path)['headers']) if self.project_seismic_entry(path) else dict(headers) for key,path in files.items()}
+        return dict(files=files,headers=headers,input_headers=mappings), (str(self.project.path),tuple(stamps),json.dumps(mappings,sort_keys=True))
 
     def read_seismic_geometry(self):
         if self.geometry_process is not None:return
         config,signature=self.geometry_config()
         if signature==self.geometry_signature:return
         self.geometry_signature=signature
+        cached={}
+        for kind,path in config['files'].items():
+            entry=self.project_seismic_entry(path);preview=(entry or {}).get('preflight',{})
+            try:current_stamp=dict(size=Path(path).stat().st_size,mtime_ns=Path(path).stat().st_mtime_ns)
+            except OSError:continue
+            if preview.get('passed') and preview.get('headers')==entry.get('headers') and preview.get('stamp')==current_stamp:
+                cached[kind]=dict(inline=preview['inline'],crossline=preview['crossline'],traces=preview['traces'])
+        if cached and len(cached)==len(config['files']):
+            self.geometry_confirmed_signature=signature;self.display_seismic_geometry(dict(files=cached))
+            self.set_geometry_text(self.data_geometry_label.text()+'\n已复用项目导入预检范围；预测前仍逐道检查两个属性体的一致性。');return
         if not config['files'] or not any(Path(p).is_file() for p in config['files'].values()):
             self.set_geometry_text('尚未找到预测输入 SEG-Y 文件，请在“数据 → 导入数据 → 地震输入与单位”选择文件。');return
         generation=self.geometry_generation
@@ -230,10 +255,11 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
             errors=bytes(proc.readAllStandardError()).decode('utf-8',errors='replace')
             self.geometry_process=None; proc.deleteLater()
             if generation!=self.geometry_generation or signature!=self.geometry_config()[1]:
-                self.geometry_signature=None; self.geometry_timer.start();return
+                self.geometry_signature=None;return
             try:
                 result=json.loads(output)
                 if 'error' in result:raise ValueError(result['error'])
+                if result.get('files') and all('error' not in item for item in result['files'].values()):self.geometry_confirmed_signature=signature
                 self.display_seismic_geometry(result)
             except Exception as exc:self.set_geometry_text('地震线号范围读取失败：'+(errors.strip() or str(exc)))
         proc.started.connect(send); proc.finished.connect(finish)
@@ -281,7 +307,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
         for key, edit in self.physics_edits.items():
             edit.setValue(cfg["physics"][key]); edit.setEnabled(self.physical_enabled.isChecked())
         self.populate_tree_settings(cfg)
-        self.td_method.setCurrentText(td["method"]); self.coefficients.setText(", ".join(map(str, td.get("coefficients", []))))
+        self.td_method.setCurrentText('polynomial' if td['method']=='unset' else td["method"]); self.coefficients.setText(", ".join(map(str, td.get("coefficients", []))))
         self.td_file.setText(td.get("table_file", ""))
         for attr, key in (("td_unit", "time_unit"), ("td_convention", "time_convention"), ("td_depth_unit", "depth_unit")):
             getattr(self, attr).setCurrentText(td[key])
@@ -296,7 +322,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
 
     def collect_settings(self, scope='all'):
         cfg = deepcopy(self.settings); data = cfg["data"]
-        independent_task=scope in ('prediction','seismic','traditional')
+        independent_task=scope in ('prediction','seismic','spatial','traditional')
         cfg["project_data"] = self.catalog.collect(); cfg["project_data"]["pressure_result"] = self.pressure_result.text().strip()
         cfg['project_data']['wells']=deepcopy(self.library.wells)
         split = lambda text: [v.strip() for v in text.replace("，", ",").split(",") if v.strip()]
@@ -305,7 +331,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
                     development_wells=self.train_files.names() if self.train_files.ready() else [],validation_wells=[],blind_wells=[])
         data.update(split_method="random_points" if self.split_method.currentIndex() == 0 else "leave_one_well_out", train_ratio=self.train_percent.value()/100)
         if self.library.active:
-            data.update(training_selection='well_library',development_wells=self.library.checked(self.library.well_list),blind_wells=[],validation_wells=[],features=self.library.checked(self.library.feature_list),target_curve=self.library.target.currentText() or 'Pp',feature_units=self.library.selected_units())
+            data.update(training_selection='well_library',development_wells=self.library.checked(self.library.well_list),blind_wells=[],validation_wells=[],features=self.library.checked(self.library.feature_list),target_curve=self.library.target.currentText() or self.settings['data'].get('target_curve','Pp'),feature_units=self.library.selected_units())
         data['validation_wells']=[]
         if not independent_task:cfg["training"]["seed"] = int(self.seed.text().strip())
         cfg["well_prediction"] = self.well_prediction.collect()
@@ -323,13 +349,21 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
             for key, edit in self.physics_edits.items(): cfg["physics"][key] = edit.value()
         else:
             cfg['data']=deepcopy(self.settings['data'])
-        try:coefficients=[float(v) for v in split(self.coefficients.text())] if scope not in ('prediction','training','traditional') else deepcopy(cfg['time_depth'].get('coefficients',[]))
+        try:coefficients=[float(v) for v in split(self.coefficients.text())] if scope not in ('prediction','seismic','training','traditional') else deepcopy(cfg['time_depth'].get('coefficients',[]))
         except ValueError:
             if self.td_method.currentText()!='table':raise
             coefficients=deepcopy(cfg['time_depth'].get('coefficients',[]))
         cfg["time_depth"].update(method=self.td_method.currentText(), coefficients=coefficients,
             table_file=self.td_file.text().strip(), time_unit=self.td_unit.currentText(), time_convention=self.td_convention.currentText(),
             depth_unit=self.td_depth_unit.currentText())
+        if not (self.coefficients.text().strip() if self.td_method.currentText()=='polynomial' else self.td_file.text().strip()):
+            from .project_removal import unset_time_depth
+            cfg['time_depth']=unset_time_depth()
+        if scope=='seismic':
+            self.collect_project_seismic_inputs(cfg)
+            cfg['time_depth'],ident,name=self.selected_seismic_time_depth()
+            if cfg['time_depth']['time_convention']!=cfg['seismic']['time_convention']:raise ValueError('所选时深关系与项目地震体的单/双程时间类型不一致。')
+            cfg['seismic'].update(time_depth_id=ident,time_depth_name=name)
         if cfg['algorithm']['name']=='mlp' and (not cfg["algorithm"]["hidden_sizes"] or any(v <= 0 for v in cfg["algorithm"]["hidden_sizes"])):
             raise ValueError("隐藏层必须为正整数列表")
         if hasattr(self,'shell'):cfg['workspace']=deepcopy(self.shell.workspace_settings())
@@ -550,7 +584,12 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, QMainWindow):
             self.cancel_task()
             self.status.setText("请等待当前任务结束后关闭窗口。"); event.ignore()
         else:
+            from .well_seismic_dialog import WellSeismicDialog
+            for dialog in self.findChildren(WellSeismicDialog):dialog.cancel_work(quiet=True)
+            from .plane_attribute_dialog import PlaneAttributeDialog
+            for dialog in self.findChildren(PlaneAttributeDialog):dialog.stop()
             self.rock_physics.stop()
+            if self.shell.view_save_timer.isActive():self.shell.save_view_state()
             self.shell.timer.stop()
             self.shell.workspace.shutdown()
             self.library.stop();self.shell.curve_viewer.stop()

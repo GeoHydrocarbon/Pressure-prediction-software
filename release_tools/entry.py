@@ -10,7 +10,7 @@ def main():
             stream.reconfigure(encoding='utf-8', errors='replace')
     if len(sys.argv) > 1 and sys.argv[1] == "--pressure-worker":
         module = sys.argv[2]
-        if module not in ("overpressure", "overpressure.slice_worker", "overpressure.seismic_geometry", "overpressure.browser_worker", "overpressure.rock_physics.worker", "overpressure.well_seismic"):
+        if module not in ("overpressure", "overpressure.slice_worker", "overpressure.seismic_geometry", "overpressure.browser_worker", "overpressure.rock_physics.worker", "overpressure.well_seismic", "overpressure.plane_attribute"):
             raise ValueError("Unknown worker module")
         sys.argv = [module, *sys.argv[3:]]
         runpy.run_module(module, run_name="__main__")
@@ -89,7 +89,8 @@ def main():
                     source=Path(sys.argv[3]).resolve();before=source.stat()
                     dialog=SeismicImportDialog(window,source,dict(headers=STANDARD))
                     dialog.screen_guard.available_rect=lambda:QRect(0,0,1600,1050)
-                    dialog.show();wait_for(lambda:dialog.preview_complete)
+                    dialog.show();app.processEvents();assert dialog.process is None and not dialog.preview_complete
+                    dialog.preview_button.click();wait_for(lambda:dialog.preview_complete)
                     if not dialog.checked:
                         dialog.presets.setCurrentIndex(2);dialog.preview_button.click()
                         wait_for(lambda:dialog.preview_complete)
@@ -109,7 +110,7 @@ def main():
                     window.grab().save(str(report.with_name(report.stem+'_segy_map.png')))
                     after=source.stat();assert (before.st_size,before.st_mtime_ns)==(after.st_size,after.st_mtime_ns)
                     result['segy_import']=dict(passed=True,headers=settings['headers'],traces=panel.metadata['traces'],
-                        inline=panel.metadata['inline_range'],crossline=panel.metadata['crossline_range'],section=True)
+                        inline=panel.metadata['inline_range'],crossline=panel.metadata['crossline_range'],section=True,manual_preflight=True)
                 if len(sys.argv)>4:
                     from copy import deepcopy
                     from overpressure.well_seismic_dialog import WellSeismicDialog
@@ -134,6 +135,76 @@ def main():
                         result['well_seismic']=True
                     finally:
                         comparison_dialog.close();comparison_dialog.deleteLater();window.shell.map_sources=original_sources
+                    from overpressure.plane_attribute_dialog import PlaneAttributeDialog
+                    from overpressure.project_drag import MIME
+                    from PySide6.QtCore import QMimeData,QPoint,QPointF,Qt
+                    from PySide6.QtGui import QDragEnterEvent,QDropEvent
+                    window.shell.map_sources=lambda:[comparison]
+                    plane_dialog=PlaneAttributeDialog(window.shell)
+                    try:
+                        plane_dialog.time.setValue(1004);plane_dialog.name.setText('Synthetic plane')
+                        plane_dialog.start();wait_for(lambda:plane_dialog.process is None)
+                        assert window.shell.plane_attributes,plane_dialog.status.text()
+                        record=window.shell.plane_attributes[-1];panel=window.shell.workspace.map
+                        mime=QMimeData();mime.setData(MIME,json.dumps(dict(project=str(window.project.path.resolve()),
+                            records=[dict(plane_attribute=record['id'],path=record['path'])])).encode())
+                        enter=QDragEnterEvent(QPoint(10,10),Qt.DropAction.CopyAction,mime,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
+                        app.sendEvent(panel.canvas,enter);assert enter.isAccepted()
+                        drop=QDropEvent(QPointF(10,10),Qt.DropAction.CopyAction,mime,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
+                        app.sendEvent(panel.canvas,drop);assert drop.isAccepted()
+                        panel.layer_alpha.setValue(.4);panel.layer_cmap.setCurrentText('coolwarm')
+                        assert panel.plane_layers[-1]['alpha']==.4
+                        window.shell.workspace.map_window.close();window.shell.workspace.show_map()
+                        assert len(panel.plane_layers)==1
+                        window.shell.persist_workspace();assert window.settings['workspace']['map']['plane_layers']
+                        panel.grab().save(str(report.with_name(report.stem+'_plane_map.png')))
+                        result['plane_objects']=True
+                    finally:
+                        plane_dialog.done(0);plane_dialog.deleteLater();window.shell.map_sources=original_sources
+                # Exercise the actual selector and reference removal in the frozen UI.
+                from PySide6.QtWidgets import QMessageBox
+                relation=window.shell.remember_time_depth(dict(method='polynomial',coefficients=[50.,1600.],time_unit='s',time_convention='twt',depth_unit='m'))
+                for kind,path in (('density',Path(sys.argv[3])),('impedance',Path(sys.argv[3]).parent/'impedance.sgy')):
+                    existing=window.project_seismic_entry(str(path))
+                    if existing is None:
+                        dialog=SeismicImportDialog(window,path,dict(headers=STANDARD));dialog.show();dialog.preview_button.click()
+                        wait_for(lambda:dialog.preview_complete);assert dialog.checked is not None,dialog.summary.toPlainText()
+                        window.shell.extra_volumes.append(dialog.values());dialog.accept()
+                    window.refresh_project_seismic_inputs()
+                    choice=window.project_seismic_choices[kind];choice.setCurrentIndex(choice.findData(str(path)))
+                window.den_unit.setCurrentText('kg/m3');window.ip_unit.setCurrentText('kg/m3*m/s')
+                window.refresh_seismic_geometry();assert window.geometry_process is None and '复用' in window.data_geometry_label.text()
+                result['project_seismic_inputs']=True
+                assert not window.seismic_time_depth_choice.currentData()
+                try:window.collect_settings('seismic')
+                except ValueError as exc:assert '明确选择' in str(exc)
+                else:raise AssertionError('Prediction accepted an implicit time-depth relation')
+                window.seismic_time_depth_choice.setCurrentIndex(window.seismic_time_depth_choice.findData(relation['id']))
+                selected=window.collect_settings('seismic');assert selected['time_depth']['coefficients']==[50.,1600.]
+                assert selected['seismic']['time_depth_id']==relation['id']
+                window.shell.workspace.module_dialogs[5].screen_guard.available_rect=lambda:QRect(0,0,1600,1050)
+                window.shell.show_page(5);app.processEvents()
+                window.shell.workspace.module_dialogs[5].grab().save(str(report.with_name(report.stem+'_prediction_relation.png')))
+                window.shell.workspace.module_dialogs[5].hide()
+                window.library.wells[0]['time_depth_id']=relation['id']
+                question,warning=QMessageBox.question,QMessageBox.warning;warnings=[]
+                QMessageBox.question=lambda *_args:QMessageBox.StandardButton.Yes
+                QMessageBox.warning=lambda *_args:warnings.append(str(_args[-1]))
+                try:
+                    window.shell.remove_reference(dict(relation_id=relation['id'],time_depth=True))
+                    assert not warnings,warnings
+                    assert not window.seismic_time_depth_choice.currentData()
+                    assert relation['id'] not in [e['id'] for e in window.shell.time_depth_relations]
+                    assert 'time_depth_id' not in window.library.wells[0]
+                    dummy=report.parent/'reference_only_model';dummy.mkdir();weights=dummy/'weights.pt';weights.write_bytes(b'synthetic reference')
+                    window.shell.results.append(dict(path=str(dummy),artifact='final_model'))
+                    window.bundle_path.setText(str(dummy));window.seismic_bundle.setText(str(dummy))
+                    window.shell.remove_reference(dict(model=True,path=str(dummy)))
+                    assert not warnings,warnings
+                    assert not window.bundle_path.text() and not window.seismic_bundle.text()
+                    assert weights.read_bytes()==b'synthetic reference'
+                finally:QMessageBox.question,QMessageBox.warning=question,warning
+                result['seismic_time_depth_selection']=True;result['project_object_removal']=True
                 report.write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')
             except BaseException as exc:
                 import traceback

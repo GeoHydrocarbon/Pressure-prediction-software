@@ -43,6 +43,8 @@ def predict(project, bundle_path, *, full=False, line_range=None, trace_start=0,
     feature_indices=[FEATURES.index(name) for name in bundle.features]
     if bundle.metadata["purpose"] == "smoke_test": raise ValueError("软件链路试算模型不能用于地震压力预测，请选择正式训练模型")
     cfg = project.settings; seismic = cfg["seismic"]; td = TimeDepth(project)
+    from .seismic_headers import input_headers
+    density_headers=input_headers(seismic,'density')
     if td.config['time_convention']!=seismic['time_convention']:raise ValueError('输入时间与时深关系的单/双程时间类型不一致')
     emit("stage", message="正在校验输入地震体的逐道几何与采样")
     inspection = inspect_seismic(project, sample_attributes=False)
@@ -52,8 +54,8 @@ def predict(project, bundle_path, *, full=False, line_range=None, trace_start=0,
     if ns > MAX_BLOCK_POINTS: raise ValueError("单道采样点数超过当前分块上限，请先分段处理")
     if line_range is not None:
         with segyio.open(str(project.resolve(seismic['density_file'])), 'r', ignore_geometry=True) as source:
-            inline = np.asarray(source.attributes(seismic['header_fields']['inline'])[:])
-            crossline = np.asarray(source.attributes(seismic['header_fields']['crossline'])[:])
+            inline = np.asarray(source.attributes(density_headers['inline'])[:])
+            crossline = np.asarray(source.attributes(density_headers['crossline'])[:])
         source_indices = np.flatnonzero((inline >= il0) & (inline <= il1) & (crossline >= xl0) & (crossline <= xl1))
         trace_count = len(source_indices)
         if not trace_count: raise ValueError('自定义 Inline / Crossline 范围内没有地震道，请核对线号与道头设置')
@@ -73,6 +75,7 @@ def predict(project, bundle_path, *, full=False, line_range=None, trace_start=0,
     report = {"status": "running", "purpose": "seismic_volume" if volume else "seismic_trial", "model": str(bundle.folder),"features":list(bundle.features),"feature_units":bundle.feature_units,
               "model_weights_sha256": bundle.metadata["weights_sha256"], "input_inspection": inspection,
               "time_depth": cfg["time_depth"], "project": cfg, "output_domain": "input_time_grid", "pressure_unit": "MPa",
+              "time_depth_relation":dict(id=seismic.get('time_depth_id'),name=seismic.get('time_depth_name'),source='explicit_selection' if seismic.get('time_depth_id') else 'project_configuration'),
               "null_value": "NaN", "valid_mask": "validity.sgy: 1=predicted, 0=invalid", "shape": [trace_count, ns],
               "block_traces": block_size, "peak_block_points": 0, "outside_training_range_points": 0,
               "predicted_points": 0, "invalid_points": 0, "source_trace_selection": selection}
@@ -137,7 +140,7 @@ def predict(project, bundle_path, *, full=False, line_range=None, trace_start=0,
         with segyio.open(str(temp_pressure), "r", ignore_geometry=True) as check, segyio.open(str(temp_mask), "r", ignore_geometry=True) as mask, segyio.open(str(project.resolve(seismic["density_file"])), "r", ignore_geometry=True) as source:
             if any(f.tracecount != trace_count or len(f.samples) != ns or int(f.format) != 5 for f in (check, mask)):
                 raise ValueError("输出 SEG-Y 结构校验失败")
-            fields = {*seismic["header_fields"].values(), 109, 115, 117}
+            fields = {*density_headers.values(), 109, 115, 117}
             for start in range(0, trace_count, block_size):
                 check_cancel(cancel_file)
                 rows = range(start, min(start + block_size, trace_count))
