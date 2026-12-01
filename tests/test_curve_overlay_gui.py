@@ -29,7 +29,8 @@ class CurveOverlayTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.folder=Path(self.temp.name)
         self.project=Project(self.folder/'project.yaml',{})
-        self.viewer=CurveViewer(SimpleNamespace(project=self.project))
+        self.viewer=CurveViewer(SimpleNamespace(project=self.project,library=SimpleNamespace(wells=[]),
+            shell=SimpleNamespace(time_depth_relations=[])))
         self.addCleanup(self.viewer.close)
         self.addCleanup(self.viewer.stop)
 
