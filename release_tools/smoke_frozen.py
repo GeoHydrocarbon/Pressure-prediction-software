@@ -156,6 +156,14 @@ def main():
             assert curve['unit']=='MPa' and curve['values'][0]==1. and curve['time'][0]==1000 and curve['depth'][0]==1000
             assert extracted['statistics'][0]['count']==9
             if mode=='trajectory':assert curve['crossline'][-1]==21
+        # Exercise 1D Basin Modeling frozen worker with built-in synthetic benchmark payload
+        from overpressure.basin_modeling.service import benchmark_test_well_payload
+        bm_payload=benchmark_test_well_payload()
+        bm_payload['options']['max_dt_ma']=1.0
+        bm_text=run('overpressure.basin_modeling.worker',[],json.dumps(dict(config=bm_payload,output_dir=str(folder/'outputs/basin_modeling'))))
+        bm_events=[json.loads(line) for line in bm_text.splitlines() if line.startswith('{')]
+        assert bm_events and bm_events[-1].get('event')=='completed',bm_text
+        assert float(bm_events[-1]['summary']['max_thickness_error_m'])<0.4,bm_events[-1]
         report = folder/'gui.json'
         result = subprocess.run([str(gui),'--gui-smoke',str(report),str(seismic),str(comparison_config)],env=env,cwd=folder,timeout=120)
         if result.returncode or not report.exists():
@@ -163,7 +171,7 @@ def main():
             raise RuntimeError('Packaged GUI did not pass: '+detail)
         gui_report=json.loads(report.read_text(encoding='utf-8'))
         assert gui_report['gui']=='passed',gui_report
-        for field in ('blank_project','traditional_module','mixed_tracks','curve_styles','legend_settings','reopen_plot','rock_physics_live','rock_physics_save','well_seismic','seismic_time_depth_selection','project_object_removal','project_seismic_inputs','plane_objects'):
+        for field in ('blank_project','traditional_module','mixed_tracks','curve_styles','legend_settings','reopen_plot','rock_physics_live','rock_physics_save','well_seismic','seismic_time_depth_selection','project_object_removal','project_seismic_inputs','plane_objects','basin_modeling'):
             assert gui_report[field],gui_report
         assert gui_report['segy_import']['passed'] and gui_report['segy_import']['section'] and gui_report['segy_import']['manual_preflight'],gui_report
         if len(sys.argv)>2:
@@ -179,7 +187,8 @@ def main():
                         'RF training','XGBoost training','RockPhyPy resources','rock physics live worker','rock physics saved worker','live GUI','saved GUI',
                         'well seismic nearest worker','well seismic trajectory worker','well seismic GUI and saved curves',
                         'explicit prediction time-depth selector','persistent reference-only removal','project seismic input reuse',
-                        'plane batch worker and exact values','full plane CSV export','plane GUI extraction, drag, layer styles and reopen']),
+                        'plane batch worker and exact values','full plane CSV export','plane GUI extraction, drag, layer styles and reopen',
+                        '1D basin modeling frozen worker, GUI burial/inversion & in-place style']),
                 ensure_ascii=False,indent=2),encoding='utf-8')
         print('Packaged CPU training, SEG-Y, Map section, Eaton, blank GUI, mixed tracks and legend smoke tests passed')
 

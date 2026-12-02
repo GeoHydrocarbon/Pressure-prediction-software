@@ -26,7 +26,7 @@ class CrossValidationTests(unittest.TestCase):
         cfg["data"].update(well_file="wells.csv", development_wells=["A", "V", "C"], validation_wells=["V"], blind_wells=["B"])
         cfg["data"]["columns"]["well"] = "well"
         cfg["data"]["depth_reference"] = {"confirmed": True, "type": "TVD", "datum": "test"}
-        cfg["algorithm"].update(hidden_sizes=[4], dropout=0)
+        cfg["algorithm"].update(name="mlp", hidden_sizes=[4], dropout=0)
         cfg["training"].update(epochs=1, batch_size=8)
         self.frame = pd.DataFrame({"well": ["A", "A", "V", "V", "C", "C", "B"], "Depth": [100, 200, 300, 400, 500, 600, 99999],
                                    "AC": [100] * 7, "DEN": [2.4] * 7, "Ip": [8000] * 7, "Pp": [10, 11, 12, 13, 14, 15, 1000]})

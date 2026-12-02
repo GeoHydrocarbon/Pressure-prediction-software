@@ -126,19 +126,41 @@ class WindowBoundsGuard(QObject):
     """Keep the decorated window within the current screen's usable work area."""
     def __init__(self,window):
         super().__init__(window);self.window=window;self.available_rect=None;self.connected=False
-        self.pending=False;self.adjusting=False;self.screen=None
+        self.pending=False;self.adjusting=False;self.screen=None;self._detached=False
         window.installEventFilter(self)
+        window.destroyed.connect(self.detach)
+
+    def detach(self,*_):
+        if self._detached:return
+        self._detached=True;self.pending=False
+        if self.screen is not None:
+            try:self.screen.availableGeometryChanged.disconnect(self.schedule)
+            except (RuntimeError,TypeError):pass
+            self.screen=None
+        window=self.window
+        if window is not None and isValid(window):
+            handle=window.windowHandle()
+            if handle is not None and self.connected:
+                try:handle.screenChanged.disconnect(self.schedule)
+                except (RuntimeError,TypeError):pass
+            try:window.removeEventFilter(self)
+            except RuntimeError:pass
+        self.connected=False
 
     def schedule(self,*_):
+        if self._detached or not isValid(self):return
         if not self.pending and not self.adjusting:
             self.pending=True;QTimer.singleShot(0,self.fit)
 
     def eventFilter(self,watched,event):
+        if self._detached:return False
         if event.type() in (QEvent.Type.Show,QEvent.Type.Resize,QEvent.Type.Move,QEvent.Type.LayoutRequest,QEvent.Type.ScreenChangeInternal):self.schedule()
         return False
 
     def fit(self):
-        self.pending=False;window=self.window
+        self.pending=False
+        if self._detached or not isValid(self):return
+        window=self.window
         if not isValid(window) or not window.isVisible() or self.adjusting:return
         handle=window.windowHandle()
         if handle is not None and not self.connected:

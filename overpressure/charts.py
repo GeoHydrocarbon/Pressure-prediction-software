@@ -33,6 +33,9 @@ class FigureStyle:
     axis_label_size: float | None = None
     tick_size: float | None = None
     legend_size: float | None = None
+    annotation_size: float | None = None
+    colorbar_label_size: float | None = None
+    colorbar_tick_size: float | None = None
 
     def validate(self):
         for name, low, high in (("font_size", 5, 36), ("title_size", 5, 48), ("width_cm", 5, 50),
@@ -40,7 +43,7 @@ class FigureStyle:
             value = getattr(self, name)
             if not np.isfinite(value) or not low <= value <= high:
                 raise ValueError(f"绘图设置 {name} 必须在 {low} 至 {high} 之间")
-        for name in ('axis_label_size','tick_size','legend_size'):
+        for name in ('axis_label_size','tick_size','legend_size','annotation_size','colorbar_label_size','colorbar_tick_size'):
             value=getattr(self,name)
             if value is not None and (not np.isfinite(value) or not 5<=value<=36):raise ValueError(f'绘图设置 {name} 必须在 5 至 36 之间')
         if not self.font_family.strip(): raise ValueError("字体不能为空")

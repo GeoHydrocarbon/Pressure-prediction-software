@@ -29,7 +29,7 @@ class RefitTests(unittest.TestCase):
         cfg["data"].update(well_file="wells.csv", development_wells=["A", "V"], validation_wells=["V"], blind_wells=["B"])
         cfg["data"]["columns"]["well"] = "well"
         cfg["data"]["depth_reference"] = {"confirmed": True, "type": "TVD", "datum": "test"}
-        cfg["algorithm"].update(hidden_sizes=[4], dropout=0)
+        cfg["algorithm"].update(name="mlp", hidden_sizes=[4], dropout=0)
         cfg["training"].update(epochs=3, batch_size=8, patience=1)
         self.data = pd.DataFrame({"well": ["A", "A", "V", "V", "B"], "Depth": [100, 200, 300, 400, 99999],
                                   "AC": [100] * 5, "DEN": [2.4] * 5, "Ip": [8000] * 5, "Pp": [10, 11, 12, 13, 10000]})

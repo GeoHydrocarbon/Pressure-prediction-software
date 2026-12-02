@@ -26,10 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 class GuiContractTests(unittest.TestCase):
     def test_business_module_entries_open_dialogs_without_duplicate_toolbar_actions(self):
         shell=self.window.shell
-        self.assertEqual(list(shell.module_actions),['training','traditional','wells','seismic','rock_physics'])
+        self.assertEqual(list(shell.module_actions),['training','traditional','wells','seismic','rock_physics','basin_modeling'])
         self.assertEqual(self.window.pages.tabText(5),'三维地震预测')
         self.assertEqual(list(shell.training_actions),['mlp','rf','xgboost'])
-        for name,page in [('traditional',7),('wells',3),('seismic',5),('rock_physics',8)]:
+        for name,page in [('traditional',7),('wells',3),('seismic',5),('rock_physics',8),('basin_modeling',9)]:
             action=shell.module_actions[name]
             self.assertIsNone(action.menu())
             action.trigger()

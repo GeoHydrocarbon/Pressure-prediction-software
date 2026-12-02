@@ -10,7 +10,7 @@ from .modules.catalog import MODULES, module_for_page
 
 
 class DocumentTabs(QTabWidget):
-    TITLES=['井曲线','模型训练','时深关系','井预测与验证','成果图表','三维地震预测','地震切片','传统压力预测','岩石物理建模']
+    TITLES=['井曲线','模型训练','时深关系','井预测与验证','成果图表','三维地震预测','地震切片','传统压力预测','岩石物理建模','1D盆地模拟']
     def __init__(self):
         super().__init__();self.setObjectName('documents');self.setDocumentMode(True)
         self.setUsesScrollButtons(True);self.setMinimumSize(0,0)
@@ -512,6 +512,7 @@ class WorkstationShell:
         cfg['project_data']['well_assets']=deepcopy(self.w.catalog.assets)
         cfg['project_data']['horizons']=deepcopy(self.w.catalog.horizons)
         cfg['rock_physics']=self.w.rock_physics.collect_state()
+        cfg['basin_modeling']=self.w.basin_modeling.collect_state()
         cfg['traditional_prediction']=self.w.traditional.collect()
         temp=self.w.project.path.with_suffix('.yaml.tmp')
         temp.write_text(yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False),encoding='utf-8')
@@ -625,7 +626,20 @@ class WorkstationShell:
 
     def entries(self):
         w=self.w
-        groups={key:[] for key in ('井','地震输入','时深关系','层位','平面属性','绘图视图','模型','预测与验证成果')}
+        groups={key:[] for key in ('井','1D盆地模拟','地震输入','时深关系','层位','平面属性','绘图视图','模型','预测与验证成果')}
+        def basin_children(well_name,bcfg):
+            ev_count=len(bcfg.get('events',[]))
+            hf_count=len(bcfg.get('heat_flow_history',[]))
+            ro_count=len(bcfg.get('observed_ro',[]))
+            bht_count=len(bcfg.get('observed_bht',[]))
+            return [
+                (f'地层表 (Strat) ({ev_count} 行)',dict(page=9,basin_well=well_name,basin_section='stratigraphy')),
+                ('岩性配比 (Lith Mix)',dict(page=9,basin_well=well_name,basin_section='lith_mix')),
+                (f'热流史与 SWIT ({hf_count} 点)',dict(page=9,basin_well=well_name,basin_section='thermal')),
+                (f'实测 Ro ({ro_count} 点)',dict(page=9,basin_well=well_name,basin_section='ro')),
+                (f'实测地温 BHT ({bht_count} 点)',dict(page=9,basin_well=well_name,basin_section='bht')),
+            ]
+        basin_wells=getattr(w.basin_modeling,'wells',{})
         table=w.td_method.currentText()=='table';unit=w.td_unit.currentText();depth=w.td_depth_unit.currentText();convention='双程' if w.td_convention.currentText()=='twt' else '单程'
         path=w.td_file.text().strip() if table else ''
         label=('表：'+(Path(path).name if path else '未选择文件')) if table else f'公式（{unit} → {depth}）'
@@ -642,10 +656,14 @@ class WorkstationShell:
             cfg=entry['config'];details=cfg.get('table_file','公式系数：'+str(cfg.get('coefficients',[])))
             selected=w.seismic_time_depth_choice.currentData()==entry['id']
             groups['时深关系'].append((('地震预测已选 · ' if selected else '已加载 · ')+entry['name'],dict(page=2,time_depth=True,relation_id=entry['id'],path=cfg.get('table_file',''),details=details)))
+        library_well_names=set()
         for well in w.library.wells:
+            library_well_names.add(well['name'])
             children=[]
             entry=next((r for r in self.time_depth_relations if r['id']==well.get('time_depth_id')),None)
             if entry:children.append(('时深关系 · '+entry['name'],dict(well=well['name'],well_time_depth=True,page=0)))
+            if well['name'] in basin_wells:
+                children.append(('1D盆地模拟',dict(page=9,basin_well=well['name'],basin_root=True,basin_section='',children=basin_children(well['name'],basin_wells[well['name']]))))
             for curve in well['curves']:
                 label=curve['name']+(' · 实测点' if curve.get('role')=='measurement' else ' · 时间域' if curve.get('axis_domain')=='time' else '')
                 children.append((label,dict(page=0,well=well['name'],curve=curve['name'],path=curve['path'])))
@@ -654,6 +672,10 @@ class WorkstationShell:
                 label={'curves':'剖面对比曲线','coordinates':'井口坐标','trajectory':'井轨迹'}[asset['kind']]
                 children.append((label+' · '+Path(asset['path']).name,dict(page=0,well=well['name'],path=asset['path'],asset=index)))
             groups['井'].append((well['name'],dict(page=0,well=well['name'],children=children)))
+        for bname,bcfg in basin_wells.items():
+            if bname in library_well_names:
+                continue
+            groups['1D盆地模拟'].append((bname,dict(page=9,basin_well=bname,basin_root=True,basin_standalone=True,basin_section='',children=basin_children(bname,bcfg))))
         for name,edit in [('密度',w.den_path),('波阻抗',w.ip_path)]:
             if edit.text().strip():groups['地震输入'].append((name+' · '+Path(edit.text()).name,dict(path=edit.text().strip(),seismic_source=True)))
         for item in self.extra_volumes:
@@ -675,7 +697,7 @@ class WorkstationShell:
             if result['artifact'] not in ('seismic_index','seismic_view'):paths[result['path']]=result['artifact']
         for path,kind in paths.items():
             if kind=='final_model':continue
-            prefix={'traditional_trend':'正常压实趋势 · ','traditional_prediction':'Eaton 预测 · ','rock_physics':'岩石物理 · '}.get(kind,'')
+            prefix={'traditional_trend':'正常压实趋势 · ','traditional_prediction':'Eaton 预测 · ','rock_physics':'岩石物理 · ','basin_modeling':'1D盆地模拟 · '}.get(kind,'')
             groups['预测与验证成果'].append((prefix+Path(path).name,dict(page=6 if kind in ('seismic_volume','seismic_trial') else 4,path=path,result=kind)))
         return groups
 
@@ -698,7 +720,7 @@ class WorkstationShell:
             for i in range(node.childCount()):remember(node.child(i))
         for i in range(self.tree.topLevelItemCount()):remember(self.tree.topLevelItem(i))
         self.tree.clear()
-        routes={'井':(0,None),'地震输入':(0,1),'时深关系':(2,None),'层位':(0,2),'平面属性':(0,None),'绘图视图':(0,None),'模型':(1,None),'预测与验证成果':(4,None)}
+        routes={'井':(0,None),'1D盆地模拟':(9,None),'地震输入':(0,1),'时深关系':(2,None),'层位':(0,2),'平面属性':(0,None),'绘图视图':(0,None),'模型':(1,None),'预测与验证成果':(4,None)}
         def append(parent,label,record):
             children=record.get('children',[]);data={key:value for key,value in record.items() if key!='children'}
             child=QTreeWidgetItem([label]);child.setData(0,Qt.ItemDataRole.UserRole,data);child.setToolTip(0,record.get('details',record.get('path','')));parent.addChild(child)
@@ -724,9 +746,15 @@ class WorkstationShell:
             return
         if record.get('relation_id'):self.open_saved_time_depth(record['relation_id']);return
         if record.get('well_time_depth'):self.apply_well_time_depth(record['well']);return
+        if record.get('basin_well'):
+            self.open_basin_for_well(record['basin_well'],record.get('basin_section',''));return
         if record.get('result')=='rock_physics':
             try:self.workspace.open_rock_physics(self.w.project.resolve(record['path']))
             except Exception as exc:QMessageBox.warning(self.w,'无法查看岩石物理成果',str(exc))
+            return
+        if record.get('result')=='basin_modeling':
+            try:self.workspace.open_basin_modeling(self.w.project.resolve(record['path']))
+            except Exception as exc:QMessageBox.warning(self.w,'无法查看 1D 盆地模拟成果',str(exc))
             return
         if record.get('seismic_source'):
             self.open_map_source(record['path']);return
@@ -809,7 +837,22 @@ class WorkstationShell:
             menu.addSeparator();menu.addAction('选择训练井与曲线',lambda:self.show_page(1))
             menu.addAction('批量井预测与验证',lambda:self.show_page(3));menu.addSeparator()
             menu.addAction('传统压力预测',lambda:self.open_traditional_for_well(well))
+            menu.addAction('1D盆地模拟…',lambda:self.open_basin_for_well(well))
             menu.addAction('井震空间匹配设置…',self.well_matching_settings)
+        if record.get('group')=='1D盆地模拟':
+            menu.addAction('新建独立盆模井…',self.create_standalone_basin_well)
+            menu.addAction('从 Excel 导入新盆模井…',self.import_basin_excel_as_well)
+            menu.addAction('载入基准测试井样例',self.load_benchmark_basin_well)
+            menu.addSeparator()
+            menu.addAction('打开 1D 盆地模拟工作台',lambda:self.show_page(9))
+            menu.addAction('默认物理参数设置…',lambda:(self.show_page(9),self.w.basin_modeling.open_default_parameters_dialog()))
+            menu.addAction('模型原理与计算过程查看…',lambda:(self.show_page(9),self.w.basin_modeling.open_model_principles_dialog()))
+        if record.get('basin_well'):
+            bw=record['basin_well'];sec=record.get('basin_section','')
+            menu.addAction('打开 1D 盆地模拟',lambda wname=bw,s=sec:self.open_basin_for_well(wname,s))
+            menu.addAction('默认物理参数设置…',lambda wname=bw:(self.open_basin_for_well(wname,''),self.w.basin_modeling.open_default_parameters_dialog()))
+            if record.get('basin_standalone'):
+                menu.addAction('重命名盆模井…',lambda wname=bw:self.rename_basin_well(wname))
         if record.get('group')=='地震输入':
             menu.addAction('导入地震体 SEG-Y…',self.import_seismic)
             menu.addAction('预测属性与道头设置…',lambda:self.show_page(0,1))
@@ -898,6 +941,45 @@ class WorkstationShell:
         self.show_page(7)
         if well:self.w.traditional.analysis_well.setCurrentText(well)
 
+    def open_basin_for_well(self,well='',section=''):
+        self.show_page(9)
+        if well:
+            self.w.basin_modeling.open_well(well,section=section,create_if_missing=True)
+        elif section:
+            self.w.basin_modeling.select_section(section)
+
+    def create_standalone_basin_well(self):
+        self.show_page(9)
+        self.w.basin_modeling.create_new_well_interactive()
+
+    def load_benchmark_basin_well(self):
+        self.show_page(9)
+        self.w.basin_modeling.load_benchmark_preset()
+
+    def import_basin_excel_as_well(self):
+        self.show_page(9)
+        path,_=QFileDialog.getOpenFileName(self.w,'导入 1D 盆地模拟输入 Excel',str(self.w.project.path.parent),'Excel 文件 (*.xlsx *.xlsm)')
+        if not path:return
+        default_name=Path(path).stem
+        name,ok=QInputDialog.getText(self.w,'新盆模井名称','井名：',text=default_name)
+        name=name.strip()
+        if not ok or not name:return
+        try:
+            self.w.basin_modeling.open_well(name,section='',create_if_missing=True)
+            self.w.basin_modeling.import_excel(path,target_well=name)
+            self.w.basin_modeling.save_current_well_to_project(emit_signal=True)
+        except Exception as exc:
+            QMessageBox.warning(self.w,'导入 Excel 失败',str(exc))
+
+    def rename_basin_well(self,old_name):
+        new_name,ok=QInputDialog.getText(self.w,'重命名盆模井','新井名：',text=old_name)
+        new_name=new_name.strip()
+        if not ok or not new_name or new_name==old_name:return
+        try:
+            self.w.basin_modeling.rename_well(old_name,new_name)
+        except Exception as exc:
+            QMessageBox.warning(self.w,'重命名失败',str(exc))
+
     def open_pressure_tools(self,path):
         self.show_page(6);self.w.slices.result_dir.setText(str(self.w.project.resolve(path)));self.w.slices.load_result()
 
@@ -963,7 +1045,7 @@ class WorkstationShell:
         w=self.w
         if not removable(record):return
         importing=any(getattr(panel,'worker',None) is not None for panel in (w.train_files,w.well_prediction.log_files,w.well_prediction.point_files))
-        if w.process is not None or w.library.worker is not None or w.rock_physics.process is not None or importing:
+        if w.process is not None or w.library.worker is not None or w.rock_physics.process is not None or w.basin_modeling.process is not None or importing:
             QMessageBox.information(w,'正在运行任务','请等待当前计算/导入完成，或先取消任务后再移除对象。');return
         if ('layer' in record or 'horizon' in record) and (w.slices.horizon_import_ids or w.slices.interpolation_ids):
             QMessageBox.information(w,'正在加载层位','请等待层位加载或插值结束后再移除。');return
@@ -974,6 +1056,7 @@ class WorkstationShell:
             elif record.get('section_view'):name=next((r['name'] for r in self.section_views if r['id']==record['section_view']),name)
             elif record.get('relation_id'):name=next((e['name'] for e in self.time_depth_relations if e['id']==record['relation_id']),name)
             elif record.get('well_time_depth'):name=record['well']+' 的时深关系关联'
+            elif record.get('basin_root'):name='1D盆地模拟 · '+record.get('basin_well','')
             elif record.get('curve'):name=record['well']+' / '+record['curve']
             elif 'layer' in record:name='层位 '+w.slices.horizon_entries[record['layer']]['label']
             message='从项目移除以下对象？\n'+str(name)+'\n\n'+('\n'.join(effects['messages'])+'\n\n' if effects['messages'] else '')+'磁盘上的原始数据、模型和历史成果文件均保留。历史预测记录中的参数快照不变。'

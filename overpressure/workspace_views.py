@@ -184,6 +184,8 @@ class WorkspaceViews:
         self.sections = {}
         self.traditional_documents = {}
         self.rock_physics_documents = {}
+        self.basin_modeling_documents = {}
+        self.basin_custom_graphs = []
         self.plane_maps={}
         # Existing page controls are retained, but their ownership belongs to a
         # module dialog or a plot document, rather than the central tab bar.
@@ -198,18 +200,28 @@ class WorkspaceViews:
             title = router.tabText(index)
             router.removeTab(index)
             router.insertTab(index, QWidget(), title)
-            if index in (1, 3, 5, 7, 8):
+            if index in (1, 3, 5, 7, 8, 9):
                 dialog = QDialog(self.owner)
                 dialog.setModal(False)
                 dialog.setWindowTitle(title)
-                dialog.resize(1400 if index==8 else 850, 850 if index==8 else 760)
+                if index == 9:
+                    dialog.resize(1040, 148)
+                    dialog.setMinimumSize(940, 142)
+                else:
+                    dialog.resize(1400 if index == 8 else 850, 850 if index == 8 else 760)
                 layout = QVBoxLayout(dialog)
-                layout.setContentsMargins(8, 8, 8, 8)
-                layout.addWidget(widget)
-                widget.show()
-                close = QPushButton('关闭窗口')
-                close.clicked.connect(dialog.hide)
-                layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+                if index == 9:
+                    layout.setContentsMargins(0, 0, 0, 0)
+                    layout.setSpacing(0)
+                    layout.addWidget(widget)
+                    widget.show()
+                else:
+                    layout.setContentsMargins(8, 8, 8, 8)
+                    layout.addWidget(widget)
+                    widget.show()
+                    close = QPushButton('关闭窗口')
+                    close.clicked.connect(dialog.hide)
+                    layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
                 dialog.screen_guard = WindowBoundsGuard(dialog)
                 self.module_dialogs[index] = dialog
             else:
@@ -357,6 +369,23 @@ class WorkspaceViews:
         sub=self.rock_physics_documents[key];sub.show();self.area.setActiveSubWindow(sub);sub.showMaximized()
         return sub.widget()
 
+    def open_basin_modeling(self,path,summary=None):
+        from .basin_modeling.view import BasinModelingResultView
+        key=str(Path(path).resolve())
+        if key not in self.basin_modeling_documents:
+            panel=BasinModelingResultView(key)
+            well_name=(summary or panel.summary or {}).get('well_name','')
+            label=f'1D盆地模拟 · {well_name} ({Path(key).name})' if well_name else '1D盆地模拟 · '+Path(key).name
+            self.basin_modeling_documents[key]=self.add_document(label,panel)
+        sub=self.basin_modeling_documents[key];sub.show();self.area.setActiveSubWindow(sub);sub.showMaximized()
+        return sub.widget()
+
+    def open_basin_custom_graph(self,title,widget):
+        sub=self.add_document(title,widget)
+        self.basin_custom_graphs.append(sub)
+        sub.show();self.area.setActiveSubWindow(sub);sub.showMaximized()
+        return sub
+
     def update_traditional_trend(self,path,trend):
         sub=self.traditional_documents.get(str(path))
         if sub is not None:
@@ -396,6 +425,13 @@ class WorkspaceViews:
         for sub in self.rock_physics_documents.values():
             self.area.removeSubWindow(sub);sub.deleteLater()
         self.rock_physics_documents.clear()
+        self.owner.basin_modeling.stop()
+        for sub in self.basin_modeling_documents.values():
+            self.area.removeSubWindow(sub);sub.deleteLater()
+        self.basin_modeling_documents.clear()
+        for sub in self.basin_custom_graphs:
+            self.area.removeSubWindow(sub);sub.deleteLater()
+        self.basin_custom_graphs.clear()
         for sub in self.traditional_documents.values():
             self.area.removeSubWindow(sub);sub.deleteLater()
         self.traditional_documents.clear()

@@ -77,6 +77,9 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.rock_physics=RockPhysicsPanel(self)
         # RP pages scroll internally so worker status/cancellation stay in view.
         self.pages.addWidget(self.rock_physics)
+        from .basin_modeling.panel import BasinModelingPanel
+        self.basin_modeling=BasinModelingPanel(self)
+        self.pages.addWidget(self.basin_modeling)
         self.slices.well_config_provider = self.catalog.well_config
         self.slices.horizon_config_provider = self.catalog.horizon_configs
         self.slices.interpolation_registered = self.catalog.register_interpolated_horizon
@@ -87,6 +90,8 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         for edit in (self.coefficients,self.td_file):edit.textChanged.connect(self.time_depth_editor_changed)
         for combo in (self.td_method,self.td_unit,self.td_convention,self.td_depth_unit):combo.currentIndexChanged.connect(self.time_depth_editor_changed)
         self.rock_physics.resultReady.connect(self.rock_physics_completed)
+        self.basin_modeling.resultReady.connect(self.basin_modeling_completed)
+        self.basin_modeling.stateChanged.connect(self.basin_modeling_state_changed)
         self.nav.setCurrentRow(0)
         self.populate()
         for edit in (self.den_path,self.ip_path): edit.textChanged.connect(self.invalidate_seismic_geometry)
@@ -317,6 +322,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.well_prediction.refresh_library(cfg.get('well_prediction',{}).get('library_wells',[]))
         self.traditional.populate(cfg)
         self.rock_physics.populate(cfg.get('rock_physics',{}))
+        self.basin_modeling.populate(cfg.get('basin_modeling',{}))
         self.library.migrate_legacy(cfg)
         self.invalidate_seismic_geometry()
 
@@ -369,6 +375,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         if hasattr(self,'shell'):cfg['workspace']=deepcopy(self.shell.workspace_settings())
         cfg['traditional_prediction']=self.traditional.collect()
         cfg['rock_physics']=self.rock_physics.collect_state()
+        cfg['basin_modeling']=self.basin_modeling.collect_state()
         strip_depth_metadata(cfg); validate_settings(cfg)
         return cfg
 
@@ -408,7 +415,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             cfg['data'].update(training_selection='well_library',well_files=[],well_imports=[],development_wells=[],validation_wells=[],blind_wells=[],features=list(FEATURES),target_curve='Pp',feature_units={},split_method='random_points')
             cfg['data'].pop('well_file',None)
             cfg['project_data']=dict(wells=[],well_assets=[],horizons=[],pressure_result='',max_distance=25.,vertical_fallback=True)
-            cfg['workspace']={};cfg['traditional_prediction']={};cfg['rock_physics']={};cfg['physics']['enabled']=False
+            cfg['workspace']={};cfg['traditional_prediction']={};cfg['rock_physics']={};cfg['basin_modeling']={};cfg['physics']['enabled']=False
             cfg['seismic'].update(density_file='',impedance_file='',prediction_range={k:0 for k in self.prediction_range_edits})
             cfg['time_depth']=dict(method='polynomial',coefficients=[0.,1000.],time_unit='s',time_convention='twt',depth_unit='m',table_file='')
             cfg['well_prediction'].update(well_files=[],well_imports=[],measurement_files=[],measurement_imports=[],library_wells=[],use_library=True,independence_confirmed=False)
@@ -589,6 +596,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             from .plane_attribute_dialog import PlaneAttributeDialog
             for dialog in self.findChildren(PlaneAttributeDialog):dialog.stop()
             self.rock_physics.stop()
+            self.basin_modeling.stop()
             if self.shell.view_save_timer.isActive():self.shell.save_view_state()
             self.shell.timer.stop()
             self.shell.workspace.shutdown()
@@ -604,6 +612,8 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
     def can_switch_project(self):
         if self.rock_physics.process is not None:
             QMessageBox.information(self,'正在计算','请等待岩石物理计算完成，或先取消计算，再切换项目。');return False
+        if self.basin_modeling.process is not None:
+            QMessageBox.information(self,'正在计算','请等待 1D 盆地模拟计算完成，或先取消计算，再切换项目。');return False
         return True
 
     def rock_physics_completed(self,path,result):
@@ -615,6 +625,25 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         except Exception as exc:
             self.log.appendPlainText('岩石物理成果已生成，显示或项目关联保存失败：'+str(exc))
             QMessageBox.warning(self,'成果显示需要检查',str(exc))
+
+    def basin_modeling_completed(self,path,summary):
+        self.shell.register_result(dict(artifact='basin_modeling',path=path,smoke=False))
+        try:
+            if not getattr(self.basin_modeling,'_suppress_default_overview_once',False):
+                self.shell.workspace.open_basin_modeling(path,summary)
+            self.shell.persist_workspace()
+            self.status.setText('1D 盆地模拟完成：'+summary.get('well_name',''))
+        except Exception as exc:
+            self.log.appendPlainText('1D 盆地模拟成果已生成，显示或项目关联保存失败：'+str(exc))
+            QMessageBox.warning(self,'成果显示需要检查',str(exc))
+
+    def basin_modeling_state_changed(self):
+        try:
+            self.shell.persist_workspace()
+            self.shell.signature=None
+            self.shell.refresh_tree()
+        except Exception as exc:
+            self.log.appendPlainText('1D 盆地模拟配置保存失败：'+str(exc))
 
 
 def configure_application(app):

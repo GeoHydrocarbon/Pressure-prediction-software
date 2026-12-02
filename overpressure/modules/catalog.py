@@ -16,6 +16,7 @@ MODULES = (
     ModuleSpec('wells', '井预测与验证', (3,), ('predict-wells',)),
     ModuleSpec('seismic', '三维地震预测', (5,), ('predict-seismic',)),
     ModuleSpec('rock_physics', '岩石物理建模', (8,)),
+    ModuleSpec('basin_modeling', '1D盆地模拟', (9,), ('basin-run',)),
     ModuleSpec('results', '成果查看', (0, 4, 6), ('prepare-seismic-view',)),
 )
 

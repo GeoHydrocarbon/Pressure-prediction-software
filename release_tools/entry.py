@@ -10,7 +10,7 @@ def main():
             stream.reconfigure(encoding='utf-8', errors='replace')
     if len(sys.argv) > 1 and sys.argv[1] == "--pressure-worker":
         module = sys.argv[2]
-        if module not in ("overpressure", "overpressure.slice_worker", "overpressure.seismic_geometry", "overpressure.browser_worker", "overpressure.rock_physics.worker", "overpressure.well_seismic", "overpressure.plane_attribute"):
+        if module not in ("overpressure", "overpressure.slice_worker", "overpressure.seismic_geometry", "overpressure.browser_worker", "overpressure.rock_physics.worker", "overpressure.basin_modeling.worker", "overpressure.well_seismic", "overpressure.plane_attribute"):
             raise ValueError("Unknown worker module")
         sys.argv = [module, *sys.argv[3:]]
         runpy.run_module(module, run_name="__main__")
@@ -205,6 +205,17 @@ def main():
                     assert weights.read_bytes()==b'synthetic reference'
                 finally:QMessageBox.question,QMessageBox.warning=question,warning
                 result['seismic_time_depth_selection']=True;result['project_object_removal']=True
+                # Verify 1D Basin Modeling module opens, runs frozen worker, renders burial graph & in-place style
+                window.shell.show_page(9);app.processEvents()
+                bm_panel=window.basin_modeling
+                bm_panel.load_benchmark_preset()
+                bm_panel._current_payload['options']['max_dt_ma']=1.0
+                bm_panel.request_graph('burial',{'show_burial_curve':True,'show_isotherms':True,'show_maturity_windows':True,'contour_field':'ro'})
+                wait_for(lambda:bm_panel.process is None and bool(window.shell.workspace.basin_custom_graphs))
+                bm_view=window.shell.workspace.basin_custom_graphs[-1].widget()
+                assert bm_view.current_figure is not None and any(a.get_label()=='<colorbar>' for a in bm_view.canvas.figure.axes)
+                window.shell.workspace.module_dialogs[9].hide()
+                result['basin_modeling']=True
                 report.write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')
             except BaseException as exc:
                 import traceback

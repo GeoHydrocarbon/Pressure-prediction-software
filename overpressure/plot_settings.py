@@ -21,10 +21,14 @@ def edit_figure_style(parent, style):
     buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
     dialog.screen_guard=WindowBoundsGuard(dialog)
-    if dialog.exec()==QDialog.DialogCode.Accepted:
-        try:return replace(style,**typography.collect(),width_cm=width.value(),height_cm=height.value(),dpi=dpi.value()).validate()
-        except ValueError as exc:QMessageBox.warning(parent,'绘图设置需要修改',str(exc))
-    return None
+    try:
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            try:return replace(style,**typography.collect(),width_cm=width.value(),height_cm=height.value(),dpi=dpi.value()).validate()
+            except ValueError as exc:QMessageBox.warning(parent,'绘图设置需要修改',str(exc))
+        return None
+    finally:
+        dialog.screen_guard.detach()
+        dialog.deleteLater()
 
 
 class TypographyControls(QWidget):

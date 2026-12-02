@@ -65,11 +65,12 @@ class ModuleContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,message):ModelBundle(folder)
 
     def test_business_pages_have_unambiguous_modules(self):
-        self.assertEqual([spec.key for spec in MODULES],['training','traditional','wells','seismic','rock_physics','results'])
+        self.assertEqual([spec.key for spec in MODULES],['training','traditional','wells','seismic','rock_physics','basin_modeling','results'])
         pages=[page for spec in MODULES for page in spec.pages]
         self.assertEqual(len(pages),len(set(pages)))
         self.assertEqual(module_for_page(1).key,'training')
         self.assertEqual(module_for_page(5).key,'seismic')
         self.assertEqual(module_for_page(7).key,'traditional')
         self.assertEqual(module_for_page(8).key,'rock_physics')
+        self.assertEqual(module_for_page(9).key,'basin_modeling')
         self.assertIsNone(module_for_page(2))  # project-owned time-depth relationship

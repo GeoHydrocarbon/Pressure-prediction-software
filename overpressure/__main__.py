@@ -114,11 +114,38 @@ def main() -> int:
         traditional=sub.add_parser(command,help=help_text)
         traditional.add_argument('--project',default='project.yaml')
         traditional.add_argument('--cancel-file')
+    basin = sub.add_parser("basin-run", help="运行独立 1D 盆地模拟（埋藏/热演化/Easy%Ro/生排烃/古压力）")
+    basin.add_argument("--project", default="project.yaml")
+    basin.add_argument("--excel", help="可选：从 Excel 导入地层与实测 Ro 覆盖当前配置")
+    basin.add_argument("--output-dir", help="可选：指定输出根目录，默认 <project output_dir>/basin_modeling")
+    basin.add_argument("--preset-test-well", action="store_true", help="使用内置基准测试井参数")
+    basin.add_argument("--formats", default="png", help="导出图件格式，逗号分隔（如 png,svg,pdf）")
+    basin.add_argument("--cancel-file")
     args = parser.parse_args()
     try:
         if args.command == "audit":
             _, report = audit(args.project, args.wells_only)
             return 0 if report["status"] == "completed" else 1
+        if args.command == "basin-run":
+            from .basin_modeling.service import benchmark_test_well_payload, load_basin_excel, normalize_payload, normalize_project_state, run_basin_job
+            project = load_project(args.project)
+            if args.preset_test_well:
+                payload = benchmark_test_well_payload()
+            else:
+                state = normalize_project_state(project.settings.get("basin_modeling"))
+                active = state["active_well"]
+                payload = normalize_payload(state["wells"].get(active), state["global_defaults"]) if active else benchmark_test_well_payload(state["global_defaults"])
+            if args.excel:
+                existing_lith = {ev["name"]: ev.get("lithology_mix", {}) for ev in payload["events"] if ev.get("event_type") == "F"}
+                imported = load_basin_excel(args.excel, existing_lithology_map=existing_lith)
+                payload["events"] = imported["events"]
+                if imported["observed_ro"]:
+                    payload["observed_ro"] = imported["observed_ro"]
+            out_root = Path(args.output_dir).resolve() if args.output_dir else (project.resolve(project.settings["output_dir"]) / "basin_modeling")
+            formats = tuple(v.strip() for v in args.formats.split(",") if v.strip()) or ("png",)
+            out_dir, summary = run_basin_job(payload, out_root, export_formats=formats, progress=lambda m: print(m, flush=True))
+            print(json.dumps({"event": "completed", "artifact": "basin_modeling", "path": str(out_dir), "summary": summary}, ensure_ascii=False, allow_nan=False), flush=True)
+            return 0
         if args.command == "prepare-seismic-view":
             from .volume_reader import prepare_index
             path = prepare_index(args.result, args.cancel_file, force=args.force)

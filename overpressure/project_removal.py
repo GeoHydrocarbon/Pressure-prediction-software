@@ -18,7 +18,7 @@ def same_relation(a,b,resolve):
 
 def removable(record):
     if record.get('group'):return False
-    return any(key in record for key in ('relation_id','time_depth','well_time_depth','well','curve','asset','horizon','layer','model','result','seismic_source','extra_volume','batch','plane_attribute','section_view','plane_map_view'))
+    return any(key in record for key in ('relation_id','time_depth','well_time_depth','basin_root','well','curve','asset','horizon','layer','model','result','seismic_source','extra_volume','batch','plane_attribute','section_view','plane_map_view'))
 
 
 def plan_removal(project,record,layers):
@@ -67,6 +67,17 @@ def plan_removal(project,record,layers):
         for well in pd['wells']:
             if well['name']==record['well']:well.pop('time_depth_id',None)
         effects['spatial']=True
+    elif record.get('basin_root'):
+        bname=record.get('basin_well','')
+        bm=cfg.setdefault('basin_modeling',{})
+        wells_map=bm.get('wells',{}) if isinstance(bm,dict) else {}
+        if not isinstance(wells_map,dict) or bname not in wells_map:
+            raise ValueError('该井的 1D 盆地模拟配置已移除，请刷新后重试')
+        wells_map.pop(bname,None)
+        if bm.get('active_well')==bname:
+            bm['active_well']=next(iter(wells_map),'')
+        effects['basin_well']=bname
+        effects['messages'].append('移除该井的 1D 盆地模拟配置；磁盘上的已有模拟成果与测井曲线保留')
     elif record.get('model'):
         ws['results']=[r for r in ws.get('results',[]) if not (r.get('artifact')=='final_model' and key(r['path'])==target)]
         ws['model_aliases']={p:name for p,name in ws.get('model_aliases',{}).items() if key(p)!=target}
@@ -177,7 +188,7 @@ def snapshot(shell):
         cfg['time_depth']=dict(method=w.td_method.currentText(),coefficients=coefficients,table_file=w.td_file.text().strip(),time_unit=w.td_unit.currentText(),time_convention=w.td_convention.currentText(),depth_unit=w.td_depth_unit.currentText())
         if not (coefficients if cfg['time_depth']['method']=='polynomial' else cfg['time_depth']['table_file']):cfg['time_depth']=unset_time_depth()
     except ValueError:pass # An unrelated unfinished editor must not block removal.
-    cfg['traditional_prediction']=w.traditional.collect();cfg['rock_physics']=w.rock_physics.collect_state()
+    cfg['traditional_prediction']=w.traditional.collect();cfg['rock_physics']=w.rock_physics.collect_state();cfg['basin_modeling']=w.basin_modeling.collect_state()
     return Project(w.project.path,cfg)
 
 
@@ -210,6 +221,8 @@ def apply_removal(shell,cfg,effects):
     if effects['well']:
         w.rock_physics.populate(cfg.get('rock_physics',{}))
         w.traditional.populate(cfg)
+    if effects.get('basin_well'):
+        w.basin_modeling.populate(cfg.get('basin_modeling',{}))
     if effects['batch']:
         panel={'训练井文件':w.train_files,'预测井文件':w.well_prediction.log_files,'实测压力点':w.well_prediction.point_files}[effects['batch']]
         section=cfg['data'] if effects['batch']=='训练井文件' else cfg['well_prediction']
@@ -221,7 +234,7 @@ def apply_removal(shell,cfg,effects):
     if not view_only and matches((shell.workspace.map.open_config or {}).get('path','')):
         for ident in list(shell.workspace.sections):shell.workspace.remove_section(ident)
         shell.workspace.map.paths={}
-    for documents in (shell.workspace.traditional_documents,shell.workspace.rock_physics_documents):
+    for documents in (shell.workspace.traditional_documents,shell.workspace.rock_physics_documents,shell.workspace.basin_modeling_documents):
         for key in list(documents):
             if matches(key):
                 sub=documents.pop(key);shell.workspace.area.removeSubWindow(sub);sub.deleteLater()
