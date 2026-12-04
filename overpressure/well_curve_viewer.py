@@ -30,10 +30,12 @@ class CurveReader(QThread):
             for ref in self.refs:
                 if self.isInterruptionRequested():return
                 path=ref['path']
-                if path not in tables:
+                import_opts=ref.get('import_options')
+                cache_key=(path,repr(sorted((import_opts or {}).items())))
+                if cache_key not in tables:
                     dtype={r['well_column']:'string' for r in self.refs if r['path']==path and r.get('well_column')}
-                    tables[path]=read_table(Path(path),dtype=dtype or None)
-                raw=tables[path]
+                    tables[cache_key]=read_table(Path(path),dtype=dtype or None,import_options=import_opts)
+                raw=tables[cache_key]
                 if ref.get('well_column'):raw=raw.loc[raw[ref['well_column']].astype('string').str.strip().eq(ref.get('well_value',self.well)).fillna(False)]
                 if raw.empty:raise ValueError(f'{self.well} / {ref["name"]} 没有可读取的数据')
                 domain='depth'
@@ -78,9 +80,10 @@ class TrackCanvas(FigureCanvasQTAgg):
 class CurveViewer(QWidget):
     def __init__(self,owner):
         super().__init__();self.owner=owner;self.worker=None;self.generation=0;self.pending=None;self.closing=False
-        self.datasets=[];self.weights=[];self.axes=[];self.base_axes=[];self.track_ids=[];self.axis_label='Depth (m)'
-        self.curve_styles={};self.assignments={};self.populating=False;self.track_drag=None
+        self.datasets=[];self.weights=[];self.axes=[];self.base_axes=[];self.formation_axis=None;self.track_ids=[];self.axis_label='Depth (m)'
+        self.curve_styles={};self.assignments={};self.populating=False;self.track_drag=None;self._override_formations=None
         self.legend_settings={};self.legends={};self.picked_legend=None;self.legend_release_cid=None
+        self.plot_style=FigureStyle(font_family='Microsoft YaHei',font_size=10.0,axis_label_size=10.0,tick_size=9.5,legend_size=9.0,title_size=11.0)
         layout=QVBoxLayout(self);self.caption=QLabel('双击查看单曲线；Ctrl / Shift 多选同井曲线后，右键绘制。');self.caption.setWordWrap(True);layout.addWidget(self.caption)
         row=FlowLayout();self.mode=QComboBox();self.mode.addItems(['分道显示','同框叠加','自定义分道']);row.addWidget(self.mode)
         self.mode.setToolTip('叠加时相同单位共用横轴；不同单位使用独立横轴。曲线保持原始深度采样，实测压力以点显示。')
@@ -88,6 +91,15 @@ class CurveViewer(QWidget):
         self.settings_button.clicked.connect(self.plot_settings)
         self.legend_button=QPushButton('图例设置…');row.addWidget(self.legend_button)
         self.legend_button.clicked.connect(self.edit_legends)
+        self.font_button=QPushButton('字体/样式…');row.addWidget(self.font_button)
+        self.font_button.clicked.connect(self.edit_plot_style)
+        self.show_formations_cb=QCheckBox('显示地层分层');self.show_formations_cb.setChecked(True);row.addWidget(self.show_formations_cb)
+        self.show_formations_cb.setToolTip('若当前井已录入或导入地层分层，则在左侧绘制地层柱并在各道叠加地层界线。')
+        self.show_formations_cb.toggled.connect(lambda *_:self.draw_tracks())
+        self.formations_button=QPushButton('地层分层…');row.addWidget(self.formations_button)
+        self.formations_button.clicked.connect(self.edit_well_formations)
+        self.copy_button=QPushButton('复制图片');self.copy_button.setToolTip('复制当前测井图到剪贴板（≥300 DPI）');row.addWidget(self.copy_button)
+        self.copy_button.clicked.connect(self.copy_to_clipboard)
         self.lock=QCheckBox('锁定比例');row.addWidget(self.lock)
         self.fit_button=QPushButton('适应窗口');row.addWidget(self.fit_button);self.reset_button=QPushButton('恢复布局');row.addWidget(self.reset_button)
         self.list_toggle=QCheckBox('曲线列表');self.list_toggle.setChecked(True);row.addWidget(self.list_toggle)
@@ -112,7 +124,19 @@ class CurveViewer(QWidget):
         self.mode.currentIndexChanged.connect(self.change_mode)
         self.canvas.mpl_connect('button_press_event',self.press_divider);self.canvas.mpl_connect('motion_notify_event',self.move_divider);self.canvas.mpl_connect('button_release_event',self.release_divider)
         self.canvas.mpl_connect('pick_event',self.pick_legend)
+        from .plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, '_apply_plot_style_inplace')
         self.update_track_panel()
+
+    def copy_to_clipboard(self):
+        from .plot_settings import copy_figure_to_clipboard
+        if not self.datasets:return
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.plot_style)
+            self.caption.setText(f'已复制高清测井图到剪贴板（{w} × {h} px，{dpi} DPI），可直接 Ctrl+V 粘贴。')
+        except Exception as exc:
+            QMessageBox.warning(self, '复制图片失败', str(exc))
     def show_curve(self,well,ref):self.show_curves(well,[ref])
     def enable_project_drop(self):
         from .project_drag import ObjectDropFilter
@@ -250,17 +274,43 @@ class CurveViewer(QWidget):
         self.populating=False;self.update_track_panel()
     def update_track_panel(self,*_):
         self.list_toggle.setEnabled(len(self.datasets)>1);self.track_panel.setVisible(len(self.datasets)>1 and self.list_toggle.isChecked())
+    def active_well_formations(self):
+        if self._override_formations is not None:
+            return list(self._override_formations)
+        if not self.datasets or self.owner is None or not hasattr(self.owner, 'library'):
+            return []
+        well_name = self.datasets[0].get('well', '')
+        wells = getattr(self.owner.library, 'wells', []) or []
+        well_obj = next((w for w in wells if w.get('name') == well_name), None)
+        return list(well_obj.get('formations') or []) if well_obj is not None else []
+
+    def edit_well_formations(self):
+        if not self.datasets or self.owner is None or not hasattr(self.owner, 'shell'):
+            return
+        well_name = self.datasets[0].get('well', '')
+        if well_name:
+            self.owner.shell.edit_well_info(well_name, initial_tab=2)
+
     def draw_tracks(self):
+        from .plot_settings import reset_toolbar_dialogs
+        reset_toolbar_dialogs(self.toolbar)
         for legend,_,_ in self.legends.values():legend.set_draggable(False)
         if self.legend_release_cid is not None:self.canvas.mpl_disconnect(self.legend_release_cid)
         self.legends={};self.picked_legend=None
-        self.track_drag=None;self.canvas.figure.clear();self.axes=[];self.base_axes=[]
+        self.track_drag=None;self.canvas.figure.clear();self.axes=[];self.base_axes=[];self.formation_axis=None
         if not self.datasets:
             self.caption.setText('当前没有曲线；可从左侧井对象重新选择。');self.canvas.draw_idle();return
         tracks=self.groups();ids=[key for key,_ in tracks]
         if ids!=self.track_ids:self.weights=[1.]*len(tracks)
         self.track_ids=ids
-        bases=self.canvas.figure.subplots(1,len(tracks),sharey=True,squeeze=False,gridspec_kw=dict(width_ratios=self.weights))[0]
+        formations=self.active_well_formations() if (self.show_formations_cb.isChecked() and self.axis_label=='Depth (m)') else []
+        if formations:
+            ratios=[0.42,*self.weights]
+            all_axes=self.canvas.figure.subplots(1,len(tracks)+1,sharey=True,squeeze=False,gridspec_kw=dict(width_ratios=ratios))[0]
+            self.formation_axis=all_axes[0]
+            bases=all_axes[1:]
+        else:
+            bases=self.canvas.figure.subplots(1,len(tracks),sharey=True,squeeze=False,gridspec_kw=dict(width_ratios=self.weights))[0]
         self.base_axes=list(bases)
         finite_depth=[]
         for index,(base,(ident,datasets)) in enumerate(zip(bases,tracks)):
@@ -294,21 +344,67 @@ class CurveViewer(QWidget):
             base.grid(True,alpha=.18)
             for ax in list(unit_axes.values())[1:]:ax.grid(False)
             self.add_legend(base,unit_axes,datasets,handles)
-            if index==0:base.set_ylabel(self.axis_label)
+            if index==0 and self.formation_axis is None:base.set_ylabel(self.axis_label)
         if finite_depth:
             low,high=min(finite_depth),max(finite_depth)
             if low==high:low-=.5;high+=.5
-            bases[0].set_ylim(high,low)
-        style=FigureStyle(font_size=10,title_size=11)
-        apply_typography(self.canvas.figure,style)
+            (self.formation_axis if self.formation_axis is not None else bases[0]).set_ylim(high,low)
+        else:
+            low,high=0.0,1000.0
+        if self.formation_axis is not None and formations:
+            fm_ax=self.formation_axis
+            fm_ax.set_xlim(0.0,1.0)
+            fm_ax.set_xticks([])
+            fm_ax.set_xlabel('')
+            fm_ax.set_ylabel(self.axis_label)
+            fm_ax.set_title('地层')
+            fm_ax.grid(False)
+            boundaries=set()
+            for fm in formations:
+                top_m=float(fm['top_m']);base_m=float(fm['base_m'])
+                color=fm.get('color') or '#DCEEFB'
+                fm_ax.axhspan(top_m,base_m,facecolor=color,edgecolor='#475569',linewidth=0.9,alpha=0.88)
+                vis_top=max(top_m,low);vis_base=min(base_m,high)
+                if vis_base>vis_top:
+                    mid_z=0.5*(vis_top+vis_base)
+                    txt=fm_ax.text(0.5,mid_z,str(fm['name']),ha='center',va='center',fontweight='bold',color='#0F172A',clip_on=True)
+                    txt._basin_text_role='formation'
+                boundaries.add(top_m);boundaries.add(base_m)
+            for base in bases:
+                for bz in sorted(boundaries):
+                    if low<=bz<=high:
+                        base.axhline(bz,color='#64748B',linestyle='--',linewidth=0.85,alpha=0.72,zorder=1)
+        style=self.plot_style
+        self.canvas.figure.suptitle(self.datasets[0]['well'],fontsize=max(style.title_size,11.0),fontfamily=[style.font_family,'Microsoft YaHei','DejaVu Sans'])
+        apply_typography(self.canvas.figure,style,update_grid=True)
+        if self.formation_axis is not None:
+            self.formation_axis.grid(False)
+            self.formation_axis.set_xticks([])
         for legend,_,options in self.legends.values():
             for text in legend.get_texts():text.set_fontsize(options['fontsize'])
         self.legend_release_cid=self.canvas.mpl_connect('button_release_event',self.remember_legend_position)
-        self.canvas.figure.suptitle(self.datasets[0]['well'],fontsize=12,fontfamily=[style.font_family,'Microsoft YaHei','DejaVu Sans'])
         description=self.datasets[0]['name'] if len(self.datasets)==1 else f'{len(self.datasets)} 条测井曲线'
-        self.caption.setText(f'{self.datasets[0]["well"]} · {description} · {self.mode.currentText()} · {self.axis_label}')
+        fm_tag=f' · {len(formations)} 层地层' if formations else ''
+        self.caption.setText(f'{self.datasets[0]["well"]} · {description}{fm_tag} · {self.mode.currentText()} · {self.axis_label}')
         self.caption.setToolTip('各曲线按自身采样绘制，不重采样或插值；图框边缘调图片尺寸，虚线调道宽。')
         self.toolbar.update();self.canvas.draw_idle()
+
+    def _apply_plot_style_inplace(self, new_style):
+        from .plot_settings import apply_style_to_canvas
+        old_leg = self.plot_style.legend_size
+        self.plot_style = apply_style_to_canvas(self.canvas, self.plot_style, new_style)
+        if old_leg == new_style.legend_size:
+            for legend, _, options in self.legends.values():
+                for text in legend.get_texts():
+                    text.set_fontsize(options['fontsize'])
+            self.canvas.draw_idle()
+
+    def edit_plot_style(self):
+        from .plot_settings import edit_figure_style
+        default = FigureStyle(font_family='Microsoft YaHei', font_size=10.0, axis_label_size=10.0, tick_size=9.5, legend_size=9.0, title_size=11.0, annotation_size=10.5)
+        updated = edit_figure_style(self, self.plot_style, on_apply=self._apply_plot_style_inplace, default_style=default, show_extended=True, title='测井图字体与样式设置')
+        if updated is not None:
+            self._apply_plot_style_inplace(updated)
     def reorder_tracks(self,*_):
         if self.populating:return
         lookup={d['name']:d for d in self.datasets}
@@ -353,7 +449,8 @@ class CurveViewer(QWidget):
         if self.track_drag:
             i,x,weights,pixels=self.track_drag;total=weights[i]+weights[i+1];left=np.clip(weights[i]+(pos[0]-x)/pixels*total,.15*total,.85*total)
             self.weights=list(weights);self.weights[i]=float(left);self.weights[i+1]=float(total-left)
-            self.base_axes[0].get_subplotspec().get_gridspec().set_width_ratios(self.weights);self.canvas.setCursor(Qt.CursorShape.SplitHCursor);self.canvas.draw_idle();return
+            ratios=[0.42,*self.weights] if self.formation_axis is not None else self.weights
+            self.base_axes[0].get_subplotspec().get_gridspec().set_width_ratios(ratios);self.canvas.setCursor(Qt.CursorShape.SplitHCursor);self.canvas.draw_idle();return
         hit=any(abs(pos[0]-x)<=7 and top<=pos[1]<=bottom for x,top,bottom in self.dividers())
         self.canvas.setCursor(Qt.CursorShape.SplitHCursor if hit else Qt.CursorShape.ArrowCursor)
     def release_divider(self,event):self.track_drag=None;self.canvas.unsetCursor()

@@ -12,7 +12,10 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.ticker import MaxNLocator
 from matplotlib.text import Text
-from matplotlib import rc_context
+from matplotlib import rcParams, rc_context
+rcParams.setdefault("savefig.facecolor", "white")
+if not isinstance(rcParams.get("savefig.dpi"), (int, float)) or float(rcParams.get("savefig.dpi", 0)) < 300:
+    rcParams["savefig.dpi"] = 300
 from .evaluation import paired_points, metrics
 from .well_points import gap_limit
 
@@ -69,22 +72,130 @@ def figure_shell(style=None):
     return Figure(figsize=(style.width_cm / 2.54, style.height_cm / 2.54), dpi=100, layout="constrained")
 
 
-def apply_typography(figure,style,title_axes=None):
-    """Shared typography; custom titles apply only to plot axes, not colorbars."""
-    for text in figure.findobj(Text):
-        text.set_fontfamily([style.font_family,'Microsoft YaHei','DejaVu Sans'])
-        text.set_fontsize(style.font_size);text.set_color('#263c4a')
+def apply_typography(figure, style, title_axes=None, *, update_grid=False, preserve_colors=False):
+    """Unified in-place typography & grid styling for all software plots (preserves zoom/pan/limits)."""
+    if style is None:
+        return figure
+    font_fam = str(getattr(style, "font_family", "Microsoft YaHei") or "Microsoft YaHei").strip() or "Microsoft YaHei"
+    font_chain = [font_fam, "Microsoft YaHei", "SimHei", "DejaVu Sans"]
+
+    axis_sz = float(getattr(style, "axis_label_size", None) or getattr(style, "font_size", 11.0))
+    tick_sz = float(getattr(style, "tick_size", None) or getattr(style, "font_size", 11.0))
+    leg_sz = float(getattr(style, "legend_size", None) or getattr(style, "font_size", 11.0))
+    title_sz = float(getattr(style, "title_size", None) or axis_sz + 1.5)
+    ann_raw = getattr(style, "annotation_size", None)
+    ann_sz = float(ann_raw) if ann_raw is not None else None
+    cbar_lbl_raw = getattr(style, "colorbar_label_size", None)
+    cbar_lbl_sz = float(cbar_lbl_raw) if cbar_lbl_raw is not None else axis_sz
+    cbar_tick_raw = getattr(style, "colorbar_tick_size", None)
+    cbar_tick_sz = float(cbar_tick_raw) if cbar_tick_raw is not None else tick_sz
+    show_title = bool(getattr(style, "show_title", True))
+    custom_title = str(getattr(style, "title", "") or "").strip()
+    show_grid = bool(getattr(style, "grid", True))
+
+    if not preserve_colors:
+        for text in figure.findobj(Text):
+            text.set_fontfamily(font_chain)
+            text.set_fontsize(style.font_size)
+            text.set_color("#263c4a")
+
+    primary_axes = [a for a in figure.axes if a.get_label() != "<colorbar>"]
+    base_axes = [a for a in primary_axes if getattr(a, "_basin_primary_axis", a.patch.get_visible())] or primary_axes
+    is_single_panel = len(base_axes) == 1
+
     for ax in figure.axes:
-        ax.xaxis.label.set_fontsize(style.axis_label_size or style.font_size)
-        ax.yaxis.label.set_fontsize(style.axis_label_size or style.font_size)
-        ax.tick_params(labelsize=style.tick_size or style.font_size)
-        for axis in (ax.xaxis,ax.yaxis):axis.get_offset_text().set_fontsize(style.tick_size or style.font_size)
-        legend=ax.get_legend()
-        if legend:
-            for text in legend.get_texts():text.set_fontsize(style.legend_size or style.font_size)
-    for ax in figure.axes if title_axes is None else title_axes:
-        title=(style.title.strip() or ax.get_title()) if style.show_title else ''
-        ax.set_title(title,pad=14,fontsize=style.title_size,fontweight=700)
+        is_cbar = ax.get_label() == "<colorbar>"
+        ax.xaxis.label.set_fontfamily(font_chain)
+        ax.xaxis.label.set_fontsize(cbar_lbl_sz if is_cbar else axis_sz)
+        ax.yaxis.label.set_fontfamily(font_chain)
+        ax.yaxis.label.set_fontsize(cbar_lbl_sz if is_cbar else axis_sz)
+        ax.tick_params(axis="both", which="both", labelsize=cbar_tick_sz if is_cbar else tick_sz)
+        for lbl in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
+            lbl.set_fontfamily(font_chain)
+        for axis in (ax.xaxis, ax.yaxis):
+            ot = axis.get_offset_text()
+            if ot is not None:
+                ot.set_fontfamily(font_chain)
+                ot.set_fontsize(cbar_tick_sz if is_cbar else tick_sz)
+        for txt in ax.texts:
+            txt.set_fontfamily(font_chain)
+            role = getattr(txt, "_basin_text_role", "")
+            if ann_sz is not None:
+                if role == "formation":
+                    txt.set_fontsize(ann_sz if is_single_panel else max(ann_sz - 1.5, 8.0))
+                elif role == "contour":
+                    txt.set_fontsize(max(ann_sz - 1.0, 7.5) if is_single_panel else max(ann_sz - 2.0, 7.0))
+                elif not preserve_colors:
+                    txt.set_fontsize(ann_sz)
+        legend = ax.get_legend()
+        if legend is not None:
+            for text in legend.get_texts():
+                text.set_fontfamily(font_chain)
+                text.set_fontsize(leg_sz)
+            if legend.get_title() is not None:
+                legend.get_title().set_fontfamily(font_chain)
+                legend.get_title().set_fontsize(leg_sz)
+        if update_grid and (not is_cbar) and (ax in base_axes):
+            if show_grid:
+                if preserve_colors:
+                    ax.grid(True, ls=":", alpha=0.48, color="#94A3B8")
+                else:
+                    ax.grid(True, color="#d6e1e8", linewidth=0.6, alpha=0.65)
+            else:
+                ax.grid(False)
+
+    targets = primary_axes if title_axes is None else list(title_axes)
+    sup = getattr(figure, "_suptitle", None)
+    has_sup = sup is not None
+    if has_sup:
+        if not hasattr(figure, "_default_suptitle"):
+            figure._default_suptitle = sup.get_text()
+        if not show_title:
+            sup.set_text("")
+        else:
+            sup.set_text(custom_title or getattr(figure, "_default_suptitle", sup.get_text()))
+            sup.set_fontfamily(font_chain)
+            sup.set_fontsize(title_sz)
+    elif custom_title and show_title and title_axes is None and not is_single_panel:
+        figure.suptitle(
+            custom_title,
+            fontsize=title_sz,
+            fontfamily=font_chain,
+            fontweight="bold",
+            color="#1E3A5F" if preserve_colors else "#263c4a",
+        )
+
+    for ax in targets:
+        if ax.get_label() == "<colorbar>":
+            continue
+        if not hasattr(ax, "_default_plot_title"):
+            ax._default_plot_title = ax.get_title()
+        base_t = getattr(ax, "_default_plot_title", "")
+        apply_custom_here = bool(
+            custom_title
+            and (
+                title_axes is not None
+                or (is_single_panel and ax is base_axes[0] and not has_sup)
+            )
+        )
+        if not show_title:
+            if title_axes is not None or is_single_panel:
+                ax.set_title("")
+        elif apply_custom_here:
+            kw = dict(fontsize=title_sz, fontfamily=font_chain, fontweight=700)
+            if preserve_colors:
+                kw["color"] = "#1E3A5F"
+            else:
+                kw["pad"] = 14
+            ax.set_title(custom_title, **kw)
+        elif base_t:
+            sub_sz = title_sz if (is_single_panel or title_axes is not None) else max(title_sz - 1.5, 9.0)
+            kw = dict(fontsize=sub_sz, fontfamily=font_chain, fontweight=700)
+            if preserve_colors:
+                kw["color"] = "#1E3A5F"
+            else:
+                kw["pad"] = 14
+            ax.set_title(base_t, **kw)
     return figure
 
 
@@ -238,7 +349,7 @@ def seismic_figure(section, limits, *, figure=None, cmap="viridis", xlim=None, y
     return apply_typography(figure,style,title_axes=[ax])
 
 
-def save_figure(figure, path):
+def save_figure(figure, path, dpi=300):
     FigureCanvasAgg(figure)
-    figure.savefig(path, dpi=160)
+    figure.savefig(path, dpi=max(int(dpi), 300), facecolor="white")
     figure.clear()

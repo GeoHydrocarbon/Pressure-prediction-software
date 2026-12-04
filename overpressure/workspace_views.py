@@ -51,6 +51,10 @@ class SectionPlot(QWidget):
         export = QPushButton('导出图件…')
         export.clicked.connect(self.export)
         row.addWidget(export)
+        copy_btn = QPushButton('复制图片')
+        copy_btn.setToolTip('复制当前高清剖面图到剪贴板（≥300 DPI）')
+        copy_btn.clicked.connect(self.copy_to_clipboard)
+        row.addWidget(copy_btn)
         layout.addLayout(row)
         self.canvas = FigureCanvasQTAgg(Figure(layout='constrained'))
         self.canvas.setMinimumSize(0,0)
@@ -66,6 +70,17 @@ class SectionPlot(QWidget):
         self.low.valueChanged.connect(self.redraw)
         self.high.valueChanged.connect(self.redraw)
         self.auto.toggled.connect(self.redraw)
+        from .plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, '_apply_style_inplace')
+
+    def copy_to_clipboard(self):
+        from .plot_settings import copy_figure_to_clipboard
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.style)
+            self.note.setText(f'已复制高清剖面图到剪贴板（{w} × {h} px，{dpi} DPI）。')
+        except Exception as exc:
+            QMessageBox.warning(self, '复制图片失败', str(exc))
 
     def update_section(self, section, metadata):
         first = self.section is None
@@ -104,12 +119,8 @@ class SectionPlot(QWidget):
         figure.axes[-1].set_ylabel(self.meta.get('unit') or 'Amplitude')
         from .section_overlays import render_overlays
         render_overlays(figure.axes[0],self.meta.get('well_overlays',[]),self.overlay_settings,[self.section.y[0],self.section.y[-1]])
-        old = self.canvas.figure
-        old.clear()
-        self.canvas.figure = figure
-        figure.set_canvas(self.canvas)
-        self.toolbar.update()
-        self.canvas.draw_idle()
+        from .plot_settings import replace_canvas_figure
+        replace_canvas_figure(self.canvas, self.toolbar, figure)
 
     def export(self):
         if self.section is None:
@@ -122,42 +133,21 @@ class SectionPlot(QWidget):
             except Exception as exc:
                 QMessageBox.warning(self, '导出失败', str(exc))
 
+    def _apply_style_inplace(self, new_style):
+        from .plot_settings import apply_style_to_canvas
+        t_axes = [self.canvas.figure.axes[0]] if self.canvas.figure.axes else None
+        self.style = apply_style_to_canvas(self.canvas, self.style, new_style, title_axes=t_axes)
+
     def plot_settings(self):
-        from .plot_settings import TypographyControls, link_dimensions
-        dialog = QDialog(self)
-        dialog.setWindowTitle('剖面绘图设置')
-        dialog.resize(480, 650)
-        layout = QVBoxLayout(dialog)
-        body = QWidget()
-        form = QFormLayout(body)
-        typography = TypographyControls(self.style)
-        form.addRow(typography)
-        width, height = QDoubleSpinBox(), QDoubleSpinBox()
-        for widget, value in ((width, self.style.width_cm), (height, self.style.height_cm)):
-            widget.setRange(5, 50)
-            widget.setValue(value)
-        dpi = QSpinBox()
-        dpi.setRange(72, 600)
-        dpi.setValue(self.style.dpi)
-        form.addRow('导出宽（cm）', width)
-        form.addRow('导出高（cm）', height)
-        form.addRow('DPI', dpi)
-        link_dimensions(form, width, height, dpi)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(body)
-        layout.addWidget(scroll)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        dialog.screen_guard = WindowBoundsGuard(dialog)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            try:
-                self.style = replace(self.style, **typography.collect(), width_cm=width.value(), height_cm=height.value(), dpi=dpi.value()).validate()
-                self.redraw()
-            except Exception as exc:
-                QMessageBox.warning(self, '绘图设置需要修改', str(exc))
+        from .plot_settings import edit_figure_style
+        updated = edit_figure_style(
+            self,
+            self.style,
+            on_apply=self._apply_style_inplace,
+            title='剖面绘图设置',
+        )
+        if updated is not None:
+            self._apply_style_inplace(updated)
 
 
 class PlotSubWindow(QMdiSubWindow):

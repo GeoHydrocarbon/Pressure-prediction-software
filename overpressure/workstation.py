@@ -92,7 +92,13 @@ class WorkstationShell:
         self.tree.itemDoubleClicked.connect(self.open_item)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self.context_menu)
-        self.project_dock.setWidget(self.tree)
+        tree_host=QWidget();tree_layout=QVBoxLayout(tree_host);tree_layout.setContentsMargins(4,4,4,4);tree_layout.setSpacing(4)
+        self.tree_search=QLineEdit();self.tree_search.setObjectName('projectTreeSearch')
+        self.tree_search.setPlaceholderText('筛选井 / 曲线 / 层位 / 成果… (Ctrl+F)')
+        self.tree_search.setClearButtonEnabled(True)
+        self.tree_search.textChanged.connect(self.filter_tree)
+        tree_layout.addWidget(self.tree_search);tree_layout.addWidget(self.tree,1)
+        self.project_dock.setWidget(tree_host)
         self.parameter_dock=self.dock('显示参数','displayParameters',Qt.DockWidgetArea.RightDockWidgetArea)
         self.parameters=QStackedWidget();self.parameters.setMinimumSize(0,0)
         self.parameters.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
@@ -116,6 +122,7 @@ class WorkstationShell:
         self.workspace=WorkspaceViews(self)
         self.curve_viewer.enable_project_drop()
         self.view_save_timer=QTimer(window);self.view_save_timer.setSingleShot(True);self.view_save_timer.setInterval(800);self.view_save_timer.timeout.connect(self.save_view_state)
+        self.update_worker=None;self._manual_update_check=False
         for choice,edit in ((window.well_model_choice,window.bundle_path),(window.seismic_model_choice,window.seismic_bundle)):
             choice.currentIndexChanged.connect(lambda index,c=choice,e=edit:e.setText(c.currentData() or '') if index >= 0 else None)
             edit.textChanged.connect(self.refresh_model_choices)
@@ -125,6 +132,7 @@ class WorkstationShell:
         self.timer=QTimer(window);self.timer.setInterval(700);self.timer.timeout.connect(self.refresh_tree);self.timer.start()
         window.resize(1440,940)
         self.reset_layout();self.refresh_tree();self.page_changed(window.pages.currentIndex())
+        QTimer.singleShot(2500,self.maybe_auto_check_updates)
 
     def dock(self,title,name,area):
         dock=QDockWidget(title,self.w);dock.setObjectName(name)
@@ -249,13 +257,18 @@ class WorkstationShell:
         view=bar.addMenu('视图(&V)')
         self.action(project,'新建项目…',w.new_project,'Ctrl+N',guard=True)
         opened=self.action(project,'打开项目…',w.open_project,'Ctrl+O',QStyle.StandardPixmap.SP_DirOpenIcon,True)
+        self.recent_menu=project.addMenu('最近打开的项目')
+        self.refresh_recent_projects()
         saved=self.action(project,'保存项目设置',w.save_settings,'Ctrl+S',QStyle.StandardPixmap.SP_DialogSaveButton,True)
         self.action(project,'项目另存为…',w.save_project_as,'Ctrl+Shift+S',guard=True)
         outputs=self.action(project,'成果目录',w.open_outputs,icon=QStyle.StandardPixmap.SP_DirIcon)
         project.addSeparator();self.action(project,'退出',w.close,'Alt+F4')
         imports=data.addMenu('导入数据')
+        self.action(imports,'新建井（仅需井名）…',self.create_new_well,guard=True)
+        imports.addSeparator()
         self.action(imports,'地震体 SEG-Y（显示 / 拉剖面）…',self.import_seismic,guard=True)
         self.action(imports,'井与测井曲线…',w.library.import_files,guard=True)
+        self.action(imports,'地层分层 (Tops)…',self.import_well_formations,guard=True)
         self.action(imports,'实测压力点…',lambda:w.library.import_files(measured=True),guard=True)
         for title,kind in [('井口坐标…','coordinates'),('井轨迹…','trajectory'),('井震对比曲线…','curves')]:
             self.action(imports,title,lambda k=kind:self.import_asset(k),guard=True)
@@ -274,6 +287,21 @@ class WorkstationShell:
         windows=bar.addMenu('窗口(&W)')
         self.action(windows,'平铺绘图窗口',self.workspace.tile)
         self.action(windows,'层叠绘图窗口',self.workspace.area.cascadeSubWindows)
+        windows.addSeparator()
+        self.action(windows,'复制当前图件到剪贴板',self.copy_active_plot,'Ctrl+Shift+C')
+        self.action(windows,'搜索项目对象',self.focus_tree_search,'Ctrl+F')
+        help_menu=bar.addMenu('帮助(&H)')
+        self.action(help_menu,'快速上手与快捷键一览…',self.open_help_dialog,'F1')
+        self.action(help_menu,'检查 GitHub 新版本…',lambda:self.check_for_updates(manual=True))
+        from .preferences import load_preferences
+        self.auto_update_action=QAction('启动时自动检查更新',w)
+        self.auto_update_action.setCheckable(True)
+        self.auto_update_action.setChecked(bool(load_preferences().get('auto_check_updates',True)))
+        self.auto_update_action.triggered.connect(self.toggle_auto_update_check)
+        help_menu.addAction(self.auto_update_action)
+        help_menu.addSeparator()
+        self.action(help_menu,'打开用户数据与配置目录',self.open_user_data_dir)
+        self.action(help_menu,'访问 GitHub 发布页',self.open_github_releases)
         view.addAction(self.project_dock.toggleViewAction());view.addAction(self.task_dock.toggleViewAction())
         self.parameter_action=QAction('显示参数面板',w);self.parameter_action.setCheckable(True);self.parameter_action.setChecked(True)
         self.parameter_action.triggered.connect(self.toggle_parameters);view.addAction(self.parameter_action)
@@ -662,6 +690,9 @@ class WorkstationShell:
             children=[]
             entry=next((r for r in self.time_depth_relations if r['id']==well.get('time_depth_id')),None)
             if entry:children.append(('时深关系 · '+entry['name'],dict(well=well['name'],well_time_depth=True,page=0)))
+            formations=well.get('formations') or []
+            if formations:
+                children.append((f'地层分层 ({len(formations)} 层)',dict(page=0,well=well['name'],well_formations=True)))
             if well['name'] in basin_wells:
                 children.append(('1D盆地模拟',dict(page=9,basin_well=well['name'],basin_root=True,basin_section='',children=basin_children(well['name'],basin_wells[well['name']]))))
             for curve in well['curves']:
@@ -671,7 +702,20 @@ class WorkstationShell:
                 if well['name'] not in asset.get('wells',[asset.get('well_name','')]):continue
                 label={'curves':'剖面对比曲线','coordinates':'井口坐标','trajectory':'井轨迹'}[asset['kind']]
                 children.append((label+' · '+Path(asset['path']).name,dict(page=0,well=well['name'],path=asset['path'],asset=index)))
-            groups['井'].append((well['name'],dict(page=0,well=well['name'],children=children)))
+            wh=well.get('wellhead') or {}
+            details_parts=[]
+            if wh.get('x') is not None and wh.get('y') is not None:
+                details_parts.append(f"井口坐标：X={wh['x']:g} m, Y={wh['y']:g} m")
+            if wh.get('kb_m') is not None:
+                details_parts.append(f"补心海拔 KB={wh['kb_m']:g} m")
+            if formations:
+                details_parts.append(f"地层分层：{len(formations)} 层")
+            if well.get('notes'):
+                details_parts.append(f"备注：{well['notes']}")
+            well_rec=dict(page=0,well=well['name'],children=children)
+            if details_parts:
+                well_rec['details']='\n'.join(details_parts)
+            groups['井'].append((well['name'],well_rec))
         for bname,bcfg in basin_wells.items():
             if bname in library_well_names:
                 continue
@@ -735,9 +779,79 @@ class WorkstationShell:
             parent.setExpanded(expanded.get(title,True))
             for label,record in items:
                 append(parent,label,record)
+        if hasattr(self,'tree_search') and self.tree_search.text().strip():
+            self.filter_tree(self.tree_search.text())
+
+    def focus_tree_search(self):
+        self.project_dock.show();self.project_dock.raise_()
+        self.tree_search.setFocus();self.tree_search.selectAll()
+
+    def filter_tree(self, query: str):
+        needle = (query or '').strip().lower()
+        def apply_node(item) -> bool:
+            text_match = (not needle) or (needle in item.text(0).lower())
+            child_match = False
+            for i in range(item.childCount()):
+                if apply_node(item.child(i)):
+                    child_match = True
+            visible = text_match or child_match
+            item.setHidden(not visible)
+            if needle and child_match:
+                item.setExpanded(True)
+            return visible
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            if not needle:
+                top.setHidden(False)
+                for j in range(top.childCount()):
+                    apply_node(top.child(j))
+            else:
+                has_match = False
+                for j in range(top.childCount()):
+                    if apply_node(top.child(j)):
+                        has_match = True
+                top.setHidden(not has_match)
+                if has_match:
+                    top.setExpanded(True)
+
+    def refresh_recent_projects(self, prefs_path=None):
+        if not hasattr(self, 'recent_menu'):
+            return
+        from .preferences import load_preferences, clear_recent_projects
+        self.recent_menu.clear()
+        items = load_preferences(prefs_path).get('recent_projects', [])
+        valid = [p for p in items if Path(p).is_file()]
+        if not valid:
+            empty = self.recent_menu.addAction('（暂无最近项目）')
+            empty.setEnabled(False)
+            return
+        for idx, raw_path in enumerate(valid, 1):
+            p = Path(raw_path)
+            label = f'{idx}. {p.stem}  ({p.parent})'
+            self.action(self.recent_menu, label, lambda target=str(p): self.w.open_project_path(target), guard=True)
+        self.recent_menu.addSeparator()
+        self.action(self.recent_menu, '清空最近列表', lambda: (clear_recent_projects(prefs_path), self.refresh_recent_projects(prefs_path)))
+
+    def copy_active_plot(self):
+        sub = self.workspace.area.activeSubWindow() if hasattr(self, 'workspace') else None
+        candidates = []
+        if sub is not None and sub.widget() is not None:
+            candidates.append(sub.widget())
+        current_page = self.w.pages.currentWidget() if hasattr(self.w, 'pages') else None
+        if current_page is not None:
+            candidates.append(current_page)
+        for widget in candidates:
+            fn = getattr(widget, 'copy_to_clipboard', None)
+            if callable(fn):
+                fn()
+                return
+        self.w.status.setText('当前活动窗口不支持复制图件，请先点击一个绘图窗口。')
 
     def open_item(self,item,*_):
-        record=item.data(0,Qt.ItemDataRole.UserRole) or {}
+        record=dict(item.data(0,Qt.ItemDataRole.UserRole) or {})
+        self.open_record(record)
+
+    def open_record(self,record):
         if record.get('plane_attribute'):self.show_plane(record);return
         if record.get('section_view'):self.open_section_view(record);return
         if record.get('plane_map_view'):
@@ -746,6 +860,7 @@ class WorkstationShell:
             return
         if record.get('relation_id'):self.open_saved_time_depth(record['relation_id']);return
         if record.get('well_time_depth'):self.apply_well_time_depth(record['well']);return
+        if record.get('well_formations'):self.edit_well_info(record['well'],initial_tab=2);return
         if record.get('basin_well'):
             self.open_basin_for_well(record['basin_well'],record.get('basin_section',''));return
         if record.get('result')=='rock_physics':
@@ -794,9 +909,19 @@ class WorkstationShell:
     def context_menu(self,pos):
         item=self.tree.itemAt(pos)
         if item is None:return
-        record=item.data(0,Qt.ItemDataRole.UserRole) or {};menu=QMenu(self.tree)
+        record=dict(item.data(0,Qt.ItemDataRole.UserRole) or {})
+        menu=QMenu(self.tree)
         self.build_context_menu(menu,record,item)
-        menu.exec(self.tree.viewport().mapToGlobal(pos))
+        # Pause background tree refresh while the context menu is open so
+        # QTreeWidgetItems cannot be destroyed underneath an open menu action.
+        was_active=self.timer.isActive()
+        if was_active:self.timer.stop()
+        try:
+            menu.exec(self.tree.viewport().mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
+            if was_active and not self.w.isHidden():
+                self.timer.start()
 
     def build_context_menu(self,menu,record,item=None):
         if record.get('group')=='平面属性':
@@ -826,18 +951,26 @@ class WorkstationShell:
                 overlay.setToolTip('同井曲线叠加在一个图框；相同单位共用横轴，不同单位使用独立横轴。')
                 menu.addSeparator()
         if record.get('group')=='井' or well:
-            menu.addAction('导入测井曲线…' if well else '批量导入井与测井曲线…',lambda:self.w.library.import_files(well=well))
-            menu.addAction('导入实测压力点…',lambda:self.w.library.import_files(well=well,measured=True))
-            menu.addAction('导入井口坐标…',lambda:self.w.library.import_spatial('coordinates',well))
-            menu.addAction('导入井轨迹…',lambda:self.w.library.import_spatial('trajectory',well))
-            menu.addAction('提取井旁地震道…',lambda:self.open_well_extraction(well))
+            if record.get('group')=='井':
+                menu.addAction('新建井（仅需井名）…',self.create_new_well)
+                menu.addSeparator()
             if well:
-                menu.addAction('应用时深关系…',lambda:self.apply_well_time_depth(well))
-                menu.addAction('井震曲线对比…',lambda:self.open_well_seismic(well))
+                menu.addAction('编辑井信息与手动录入…',lambda wname=well:self.edit_well_info(wname,initial_tab=0))
+                menu.addAction('编辑 / 录入地层分层…',lambda wname=well:self.edit_well_info(wname,initial_tab=2))
+                menu.addSeparator()
+            menu.addAction('导入测井曲线…' if well else '批量导入井与测井曲线…',lambda wname=well:self.w.library.import_files(well=wname))
+            menu.addAction('导入地层分层 (Tops)…' if well else '批量导入地层分层 (Tops)…',lambda wname=well:self.import_well_formations(well=wname))
+            menu.addAction('导入实测压力点…',lambda wname=well:self.w.library.import_files(well=wname,measured=True))
+            menu.addAction('导入井口坐标…',lambda wname=well:self.w.library.import_spatial('coordinates',wname))
+            menu.addAction('导入井轨迹…',lambda wname=well:self.w.library.import_spatial('trajectory',wname))
+            menu.addAction('提取井旁地震道…',lambda wname=well:self.open_well_extraction(wname))
+            if well:
+                menu.addAction('应用时深关系…',lambda wname=well:self.apply_well_time_depth(wname))
+                menu.addAction('井震曲线对比…',lambda wname=well:self.open_well_seismic(wname))
             menu.addSeparator();menu.addAction('选择训练井与曲线',lambda:self.show_page(1))
             menu.addAction('批量井预测与验证',lambda:self.show_page(3));menu.addSeparator()
-            menu.addAction('传统压力预测',lambda:self.open_traditional_for_well(well))
-            menu.addAction('1D盆地模拟…',lambda:self.open_basin_for_well(well))
+            menu.addAction('传统压力预测',lambda wname=well:self.open_traditional_for_well(wname))
+            menu.addAction('1D盆地模拟…',lambda wname=well:self.open_basin_for_well(wname))
             menu.addAction('井震空间匹配设置…',self.well_matching_settings)
         if record.get('group')=='1D盆地模拟':
             menu.addAction('新建独立盆模井…',self.create_standalone_basin_well)
@@ -872,7 +1005,7 @@ class WorkstationShell:
             report_path=self.w.slices.horizon_entries.get(record.get('layer'),{}).get('interpolation_report','')
             if 'horizon' in record and 0<=record['horizon']<len(self.w.catalog.horizons):report_path=self.w.catalog.horizons[record['horizon']].get('interpolation_report','')
             if report_path:menu.addAction('查看插值报告',lambda path=report_path:self.show_horizon_interpolation_report(path))
-        if item is not None and not time_depth:menu.addAction('打开 / 管理',lambda:self.open_item(item))
+        if item is not None and not time_depth:menu.addAction('打开 / 管理',lambda rec=dict(record):self.open_record(rec))
         if record.get('path'):
             path=self.w.project.resolve(record['path'])
             menu.addAction('打开所在文件夹',lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(path if path.is_dir() else path.parent))))
@@ -1069,3 +1202,307 @@ class WorkstationShell:
         except Exception as exc:
             QMessageBox.warning(w,'项目已保存，界面刷新失败','引用已从项目移除。请重新打开项目刷新界面。\n'+str(exc));return
         w.status.setText('引用已移除并保存；原始文件保留。')
+
+    def toggle_auto_update_check(self, checked):
+        from .preferences import load_preferences, save_preferences
+        prefs = load_preferences()
+        prefs['auto_check_updates'] = bool(checked)
+        save_preferences(prefs)
+
+    def open_user_data_dir(self):
+        from .runtime import user_data_root
+        path = user_data_root() / 'outputs'
+        path.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def open_github_releases(self):
+        from .update_checker import RELEASES_PAGE_URL
+        QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL))
+
+    def open_help_dialog(self):
+        from .update_checker import HelpQuickstartDialog
+        dialog = HelpQuickstartDialog(
+            self.w,
+            on_check_updates=lambda: self.check_for_updates(manual=True),
+            on_open_data_dir=self.open_user_data_dir,
+        )
+        try:
+            dialog.exec()
+        finally:
+            if hasattr(dialog, 'screen_guard'):
+                dialog.screen_guard.detach()
+            dialog.deleteLater()
+
+    def maybe_auto_check_updates(self):
+        from .update_checker import should_auto_check_updates
+        if should_auto_check_updates():
+            self.check_for_updates(manual=False)
+
+    def check_for_updates(self, manual: bool = False):
+        from .update_checker import UpdateCheckWorker
+        if self.update_worker is not None and self.update_worker.isRunning():
+            if manual:
+                self.w.status.setText('正在后台检查 GitHub 最新版本，请稍候…')
+            return
+        self._manual_update_check = bool(manual)
+        if manual:
+            self.w.status.setText('正在连接 GitHub 检查最新版本…')
+        worker = UpdateCheckWorker(self.w)
+        worker.checked.connect(self._on_update_checked)
+        worker.failed.connect(self._on_update_failed)
+        worker.finished.connect(self._cleanup_update_worker)
+        self.update_worker = worker
+        worker.start()
+
+    def _cleanup_update_worker(self):
+        worker = self.update_worker
+        self.update_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_update_checked(self, info):
+        from . import __version__
+        from .preferences import load_preferences
+        from .update_checker import UpdateNotificationDialog, is_newer_version
+        manual = self._manual_update_check
+        prefs = load_preferences()
+        if is_newer_version(info.version, __version__):
+            if not manual and prefs.get('skipped_version') == info.version:
+                return
+            self.w.status.setText(f'发现新版本 {info.tag_name}（当前 v{__version__}）')
+            dialog = UpdateNotificationDialog(info, current_version=__version__, parent=self.w)
+            try:
+                dialog.exec()
+            finally:
+                if hasattr(dialog, 'screen_guard'):
+                    dialog.screen_guard.detach()
+                dialog.deleteLater()
+            if hasattr(self, 'auto_update_action'):
+                self.auto_update_action.setChecked(bool(load_preferences().get('auto_check_updates', True)))
+        elif manual:
+            self.w.status.setText(f'当前已是最新版本 v{__version__}。')
+            QMessageBox.information(
+                self.w,
+                '已是最新版本',
+                f'当前版本 v{__version__} 已是 GitHub 最新正式版本（最新：{info.tag_name}）。',
+            )
+
+    def _on_update_failed(self, message: str):
+        if self._manual_update_check:
+            self.w.status.setText('检查更新失败（网络不可用或超时）。')
+            QMessageBox.information(
+                self.w,
+                '无法检查更新',
+                f'暂时无法连接 GitHub 获取版本信息（若当前为内网/离线环境属正常现象）：\n{message}',
+            )
+
+    def stop_update_worker(self):
+        worker = getattr(self, 'update_worker', None)
+        if worker is not None:
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.quit()
+                worker.wait(800)
+            self.update_worker = None
+
+    def create_new_well(self):
+        from .well_editors import NewWellDialog
+        dialog = NewWellDialog(self.w, self.w.library.well_names())
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            vals = dialog.values()
+        finally:
+            dialog.screen_guard.detach()
+            dialog.deleteLater()
+        try:
+            self.w.library.create_well(vals['name'], wellhead=vals['wellhead'] or None, notes=vals['notes'])
+            if vals['wellhead'].get('x') is not None and vals['wellhead'].get('y') is not None:
+                self._sync_manual_wellhead_asset(vals['name'], vals['wellhead'])
+            self.persist_workspace()
+            self.signature = None
+            self.refresh_tree()
+            self.w.status.setText(f"已新建井：{vals['name']}（可右键继续录入或导入测井、地层、实测压力与坐标）。")
+        except Exception as exc:
+            QMessageBox.warning(self.w, '无法新建井', str(exc))
+
+    def _sync_manual_wellhead_asset(self, well_name: str, wellhead: dict):
+        import csv
+        from .spatial_table import DEFAULT_IMPORT
+        out_dir = self.w.project.resolve(self.w.settings.get('output_dir', 'outputs'))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = (out_dir / 'manual_wellheads.csv').resolve()
+        rows_by_well = {}
+        for wobj in self.w.library.wells:
+            wh = wobj.get('wellhead') or {}
+            if wh.get('x') is not None and wh.get('y') is not None:
+                rows_by_well[wobj['name']] = (float(wh['x']), float(wh['y']))
+        if wellhead.get('x') is not None and wellhead.get('y') is not None:
+            rows_by_well[well_name] = (float(wellhead['x']), float(wellhead['y']))
+        if not rows_by_well:
+            return
+        with csv_path.open('w', encoding='utf-8-sig', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['well', 'X', 'Y'])
+            for wn, (xv, yv) in rows_by_well.items():
+                writer.writerow([wn, f'{xv:g}', f'{yv:g}'])
+        asset = dict(
+            path=str(csv_path),
+            kind='coordinates',
+            columns={'well': 'well', 'x': 'X', 'y': 'Y'},
+            well_name='',
+            table_import=dict(DEFAULT_IMPORT),
+            trajectory_mode='xy',
+            depth_unit='m',
+            relative=False,
+            angle_unit='deg',
+            initial_segment='require_zero',
+            wells=list(rows_by_well.keys()),
+        )
+        existing = next((a for a in self.w.catalog.assets if a.get('kind') == 'coordinates' and Path(self.w.project.resolve(a['path'])).resolve() == csv_path), None)
+        if existing is not None:
+            existing.update(asset)
+        else:
+            self.w.catalog.assets.append(asset)
+        self.w.catalog.refresh()
+
+    def _save_manual_measured_pressure(self, well_name: str, points: list[tuple[float, float]]):
+        import csv
+        import re
+        from .well_library import merge_wells
+        if not points:
+            return
+        out_dir = self.w.project.resolve(self.w.settings.get('output_dir', 'outputs'))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r'[^0-9A-Za-z_\u4e00-\u9fff-]+', '_', well_name).strip('_') or 'well'
+        csv_path = (out_dir / f'manual_pressure_{safe}.csv').resolve()
+        with csv_path.open('w', encoding='utf-8-sig', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['well', 'Depth', 'Pp'])
+            for z_val, p_val in points:
+                writer.writerow([well_name, f'{z_val:g}', f'{p_val:g}'])
+        ref = dict(
+            name='实测压力',
+            column='Pp',
+            unit='MPa',
+            depth_column='Depth',
+            depth_unit='m',
+            path=str(csv_path),
+            well_column='well',
+            well_value=well_name,
+            role='measurement',
+            rows=len(points),
+            depth_min=float(min(z for z, _ in points)),
+            depth_max=float(max(z for z, _ in points)),
+        )
+        self.w.library.wells = merge_wells(self.w.library.wells, [dict(name=well_name, curves=[ref])])
+
+    def _read_existing_measured_points(self, well_obj: dict) -> list[tuple[float, float]]:
+        import pandas as pd
+        from .config import unit_factor
+        from .data import read_table
+        ref = next((c for c in well_obj.get('curves', []) if c.get('role') == 'measurement'), None)
+        if ref is None:
+            return []
+        try:
+            path = self.w.project.resolve(ref['path'])
+            if not path.is_file():
+                return []
+            raw = read_table(path, dtype={ref['well_column']: 'string'} if ref.get('well_column') else None, import_options=ref.get('import_options'))
+            if ref.get('well_column'):
+                raw = raw.loc[raw[ref['well_column']].astype('string').str.strip().eq(ref.get('well_value', well_obj['name'])).fillna(False)]
+            z = pd.to_numeric(raw[ref['depth_column']], errors='coerce') * unit_factor('Depth', ref['depth_unit'])
+            p = pd.to_numeric(raw[ref['column']], errors='coerce') * unit_factor('Pp', ref.get('unit', 'MPa'))
+            valid = z.notna() & p.notna()
+            return [(float(zi), float(pi)) for zi, pi in zip(z[valid], p[valid])]
+        except Exception:
+            return []
+
+    def edit_well_info(self, well_name: str, *, initial_tab: int = 0):
+        from .well_editors import WellInfoEditorDialog
+        well_obj = self.w.library.get_well(well_name)
+        if well_obj is None:
+            return
+        measured_pts = self._read_existing_measured_points(well_obj)
+        dialog = WellInfoEditorDialog(
+            self.w,
+            well_obj,
+            existing_names=self.w.library.well_names(),
+            initial_tab=initial_tab,
+            measured_points=measured_pts,
+            on_sync_to_basin=self.w.basin_modeling.sync_formations_from_project_well,
+            on_pull_from_basin=self.w.basin_modeling.extract_formations_for_project_well,
+        )
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            res = dialog.result_payload()
+        finally:
+            dialog.screen_guard.detach()
+            dialog.deleteLater()
+
+        old_name = res['old_name']
+        new_name = res['name']
+        well_obj['name'] = new_name
+        well_obj['wellhead'] = res['wellhead']
+        well_obj['notes'] = res['notes']
+        well_obj['formations'] = res['formations']
+        if old_name != new_name:
+            for curve in well_obj.get('curves', []):
+                if not curve.get('well_column'):
+                    curve['well_value'] = new_name
+            if old_name in self.w.basin_modeling.wells and new_name not in self.w.basin_modeling.wells:
+                bcfg = self.w.basin_modeling.wells.pop(old_name)
+                bcfg['well_name'] = new_name
+                self.w.basin_modeling.wells[new_name] = bcfg
+                if self.w.basin_modeling.active_well == old_name:
+                    self.w.basin_modeling.active_well = new_name
+        if res['sync_map'] and res['wellhead'].get('x') is not None and res['wellhead'].get('y') is not None:
+            self._sync_manual_wellhead_asset(new_name, res['wellhead'])
+        if res['measured_points']:
+            self._save_manual_measured_pressure(new_name, res['measured_points'])
+        self.w.library.refresh()
+        self.persist_workspace()
+        self.signature = None
+        self.refresh_tree()
+        if hasattr(self, 'curve_viewer') and any(d.get('well') in (old_name, new_name) for d in self.curve_viewer.datasets):
+            self.curve_viewer.draw_tracks()
+        self.w.status.setText(f'已保存井 {new_name} 的信息与地层分层（{len(res["formations"])} 层）。')
+
+    def import_well_formations(self, well: str = '', file_path: str | Path | None = None):
+        from .well_editors import FORMATION_FILE_FILTER, FormationImportDialog
+        from .well_library import merge_wells
+        path = str(file_path) if file_path else QFileDialog.getOpenFileName(
+            self.w,
+            f'为井 {well} 导入地层分层' if well else '导入地层分层 (Tops)',
+            str(self.w.project.path.parent),
+            FORMATION_FILE_FILTER,
+        )[0]
+        if not path:
+            return
+        dialog = None
+        try:
+            dialog = FormationImportDialog(self.w, path, forced_well=well, existing_wells=self.w.library.well_names())
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            grouped = getattr(dialog, 'result_formations', {})
+        except Exception as exc:
+            QMessageBox.warning(self.w, '无法导入地层分层', str(exc))
+            return
+        finally:
+            if dialog is not None:
+                if hasattr(dialog, 'screen_guard'):
+                    dialog.screen_guard.detach()
+                dialog.deleteLater()
+
+        incoming = [dict(name=wname, curves=[], formations=fms) for wname, fms in grouped.items()]
+        self.w.library.wells = merge_wells(self.w.library.wells, incoming)
+        self.w.library.active = True
+        self.w.library.refresh()
+        self.persist_workspace()
+        self.signature = None
+        self.refresh_tree()
+        if hasattr(self, 'curve_viewer') and any(d.get('well') in grouped for d in self.curve_viewer.datasets):
+            self.curve_viewer.draw_tracks()
+        total_layers = sum(len(v) for v in grouped.values())
+        self.w.status.setText(f'已导入 {len(grouped)} 口井共 {total_layers} 条地层分层记录（可在测井曲线窗口叠加显示或同步至 1D 盆地模拟）。')

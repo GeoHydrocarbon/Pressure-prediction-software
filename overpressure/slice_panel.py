@@ -12,7 +12,7 @@ from .horizon_layers import add_layers
 from .ui_style import Card,polish_layouts,AspectPreview,bound_plot_dialog
 from .charts import seismic_figure,FigureStyle,apply_typography
 from .plot_frame import PlotResizeControls
-from .plot_settings import TypographyControls,link_dimensions
+from .plot_settings import TypographyControls, link_dimensions, apply_style_to_canvas, reset_toolbar_dialogs
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 
@@ -68,6 +68,7 @@ class SlicePanel(QWidget):
         self.position_label=QLabel('线号 / 时间');fields.addRow(self.position_label,self.position_group);volume_layout.addLayout(fields)
         plot_actions=QHBoxLayout();plot_actions.setProperty('keepHorizontal',True)
         self.export_button=QPushButton('导出图件…');self.export_button.clicked.connect(self.export);plot_actions.addWidget(self.export_button)
+        self.copy_button=QPushButton('复制图片');self.copy_button.setToolTip('复制当前高清切片图到剪贴板（≥300 DPI）');self.copy_button.clicked.connect(self.copy_to_clipboard);plot_actions.addWidget(self.copy_button)
         self.settings_button=QPushButton('绘图设置…');self.settings_button.setToolTip('设置坐标范围、色标、字体、图片比例及导出尺寸');self.settings_button.clicked.connect(self.display_settings);plot_actions.addWidget(self.settings_button);volume_layout.addLayout(plot_actions)
         self.along_controls=QWidget();along_layout=QVBoxLayout(self.along_controls);along_layout.setContentsMargins(0,0,0,0)
         along_fields=QFormLayout();self.along_label=QLabel('取值层位')
@@ -135,6 +136,32 @@ class SlicePanel(QWidget):
         self.control_tabs.currentChanged.connect(self.update_settings_height)
         self.layer_selected()
         self.update_sampling_controls()
+        from .plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, "_apply_broadcast_style")
+
+    def _apply_broadcast_style(self, new_style):
+        from .plot_settings import apply_style_to_canvas
+        if self.canvas.figure.axes:
+            self.plot_style = apply_style_to_canvas(
+                self.canvas,
+                self.plot_style,
+                new_style,
+                aspect_preview=self.aspect_preview,
+                title_axes=[self.canvas.figure.axes[0]],
+            )
+            self.image_width_cm = self.plot_style.width_cm
+            self.image_height_cm = self.plot_style.height_cm
+            self.image_dpi = self.plot_style.dpi
+
+    def copy_to_clipboard(self):
+        from .plot_settings import copy_figure_to_clipboard
+        try:
+            style = replace(self.plot_style, width_cm=self.image_width_cm, height_cm=self.image_height_cm, dpi=max(300, int(self.image_dpi)))
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, style)
+            self.context.setText(f"已复制高清切片图到剪贴板（{w} × {h} px，{dpi} DPI），可直接 Ctrl+V 粘贴。")
+        except Exception as exc:
+            QMessageBox.warning(self, "复制图片失败", str(exc))
 
     def set_preview_lock(self,checked):
         self.image_ratio_locked=bool(checked);self.aspect_preview.lock_ratio=bool(checked)
@@ -175,6 +202,7 @@ class SlicePanel(QWidget):
         self.shutdown(); self.stopping = False
         self.reset_display()
         self.view = VolumeIndex.load(path); self.remote = True
+        reset_toolbar_dialogs(self.toolbar)
         self.canvas.figure.clear(); self.canvas.draw_idle(); self.export_button.setEnabled(False)
         self.position.hide(); self.remote_position.show(); self.result_dir.setText(str(self.view.path.parent))
         self.base_context = f"时间域压力（MPa），{len(self.view.inline)} 道；灰色为无效/缺失，无插值，统一色标。"
@@ -248,7 +276,7 @@ class SlicePanel(QWidget):
         if mode == 3 and (not self.remote or not self.horizon_path or not self.horizon_combo.currentText()):
             message=self.horizon_load_error or ('正在载入项目层位，完成后自动显示沿层压力图…' if self.horizon_import_ids else '请在右侧“切片设置”中导入层位，再选择需要沿层取值的层位。' if self.remote else '沿层位取值需要先载入 SEG-Y 压力成果。')
             self.context.setText(message);self.latest_id=uuid4().hex;self.pending_request=None
-            self.export_button.setEnabled(False); self.settings_button.setEnabled(False); self.canvas.figure.clear()
+            self.export_button.setEnabled(False); self.settings_button.setEnabled(False); reset_toolbar_dialogs(self.toolbar); self.canvas.figure.clear()
             self.canvas.figure.text(.5,.5,message,ha='center',va='center',wrap=True,fontfamily=['Microsoft YaHei','DejaVu Sans'],fontsize=10)
             self.canvas.draw_idle(); self.last_section = None; return
         if self.remote:
@@ -270,6 +298,7 @@ class SlicePanel(QWidget):
     def render(self, section, limits, overlay=None, overlay_name=""):
         self.last_section, self.last_limits = section, limits
         self.last_overlay, self.last_overlay_name = overlay, overlay_name
+        reset_toolbar_dialogs(self.toolbar)
         xlim, ylim = self.axis_ranges.get(self.mode.currentIndex(), (None, None))
         layers=None
         if self.horizon_entries:
@@ -556,7 +585,13 @@ class SlicePanel(QWidget):
     def display_settings(self):
         if self.last_section is None:
             QMessageBox.information(self, "先载入切片", "请先载入并显示一张切片。"); return
-        dialog = self.create_display_dialog(); dialog.exec()
+        dialog = self.create_display_dialog()
+        try:
+            dialog.exec()
+        finally:
+            if hasattr(dialog, "screen_guard"):
+                dialog.screen_guard.detach()
+            dialog.deleteLater()
 
     def create_display_dialog(self):
         dialog = QDialog(self); dialog.setWindowTitle("切片绘图设置 · 坐标 / 色标 / 图片比例")
@@ -604,13 +639,33 @@ class SlicePanel(QWidget):
                 QMessageBox.warning(dialog, "范围需要修改", "每个坐标轴的最小值必须小于最大值。"); return
             if not auto_color.isChecked() and low.value() >= high.value():
                 QMessageBox.warning(dialog, "色标需要修改", "色标最小压力必须小于最大压力。"); return
-            if automatic.isChecked(): self.axis_ranges.pop(self.mode.currentIndex(), None)
-            else: self.axis_ranges[self.mode.currentIndex()] = (xlim, ylim)
-            self.color_limits = None if auto_color.isChecked() else (low.value(), high.value()); self.cmap = cmap.currentText()
+            mode_idx = self.mode.currentIndex()
+            old_axis = self.axis_ranges.get(mode_idx)
+            new_axis = None if automatic.isChecked() else (xlim, ylim)
+            old_color = self.color_limits
+            new_color = None if auto_color.isChecked() else (low.value(), high.value())
+            old_cmap = self.cmap
+            new_cmap = cmap.currentText()
+            old_w, old_h = self.image_width_cm, self.image_height_cm
+            old_style = replace(self.plot_style, width_cm=old_w, height_cm=old_h)
+            if automatic.isChecked(): self.axis_ranges.pop(mode_idx, None)
+            else: self.axis_ranges[mode_idx] = (xlim, ylim)
+            self.color_limits = new_color; self.cmap = new_cmap
             self.image_width_cm=width.value();self.image_height_cm=height.value();self.image_dpi=dpi.value()
-            self.plot_style=style
+            self.plot_style=replace(style, width_cm=self.image_width_cm, height_cm=self.image_height_cm, dpi=self.image_dpi)
             self.preview_mode='fit';self.image_ratio_locked=lock.isChecked()
-            self.preview_controls.lock.setChecked(self.image_ratio_locked);self.set_preview_lock(self.image_ratio_locked);self.refresh_display()
+            self.preview_controls.lock.setChecked(self.image_ratio_locked);self.set_preview_lock(self.image_ratio_locked)
+            data_changed = (old_axis != new_axis) or (old_color != new_color) or (old_cmap != new_cmap)
+            if data_changed or not self.canvas.figure.axes:
+                self.refresh_display()
+            else:
+                apply_style_to_canvas(
+                    self.canvas,
+                    old_style,
+                    self.plot_style,
+                    aspect_preview=self.aspect_preview,
+                    title_axes=[self.canvas.figure.axes[0]],
+                )
         buttons.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(apply)
         buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(lambda: (automatic.setChecked(True), auto_color.setChecked(True)))
         buttons.rejected.connect(dialog.reject)

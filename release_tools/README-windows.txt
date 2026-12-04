@@ -1,4 +1,4 @@
-超压预测软件 0.20.0 · Windows x64 CPU 版
+超压预测软件 0.21.0 · Windows x64 CPU 版
 
 1. 完整解压 ZIP 到本地文件夹。不要直接在压缩包内运行。
 2. 双击 PressurePrediction.exe。保留 PressureWorker.exe 与 _internal 文件夹。

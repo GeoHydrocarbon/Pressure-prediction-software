@@ -7,20 +7,22 @@ import numpy as np
 from PySide6.QtCore import QObject,QEvent,QTimer,QProcess,QProcessEnvironment,Qt,QSize
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,
     QScrollArea,QSplitter,QToolButton,QMenu,QCheckBox,QPushButton,QComboBox,QTabWidget,
-    QPlainTextEdit)
+    QPlainTextEdit,QDialog,QDialogButtonBox,QMessageBox)
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg,NavigationToolbar2QT
 
 from .runtime import application_root,worker_command
 from .well_curve_viewer import CurveViewer
 from .charts import FigureStyle,apply_typography
-from .rock_physics.well_model import FIELDS,PARAMETERS
+from .rock_physics.well_model import FIELDS,PARAMETERS,RESERVOIR_TEMPLATES
 from .flow_layout import FlowLayout
+from .ui_style import WindowBoundsGuard
 
 
 class LiveResultPane(QWidget):
     def __init__(self,owner):
         super().__init__();self.result=None;self.numeric={};self.available_names=set();self.fit_dimensions=None
+        self.baseline=None;self.cross_style=FigureStyle(font_family='Microsoft YaHei',dpi=300)
         self.fit_timer=QTimer(self);self.fit_timer.setSingleShot(True);self.fit_timer.setInterval(40);self.fit_timer.timeout.connect(self.fit_plot)
         layout=QVBoxLayout(self)
         self.heading=QLabel('选择井与孔隙度，开始建模');self.heading.setWordWrap(True);self.heading.setStyleSheet('font-size: 16px; font-weight: 600;');layout.addWidget(self.heading)
@@ -30,8 +32,14 @@ class LiveResultPane(QWidget):
         self.viewer=CurveViewer(owner);self.viewer.list_toggle.setChecked(False);self.tabs.addTab(self.viewer,'曲线对比')
         self.compact_plot_controls();self.viewer.plot_box.setMinimumHeight(180);self.viewer.plot_box.installEventFilter(self)
         cross=QWidget();box=QVBoxLayout(cross);row=QHBoxLayout();row.addWidget(QLabel('实测与模型'))
-        self.cross_property=QComboBox();self.cross_property.addItems(['Vp','Vs','密度']);self.cross_property.currentIndexChanged.connect(self.draw_cross);row.addWidget(self.cross_property);row.addStretch();box.addLayout(row)
-        self.canvas=FigureCanvasQTAgg(Figure(layout='constrained'));box.addWidget(NavigationToolbar2QT(self.canvas,self));box.addWidget(self.canvas,1);self.tabs.addTab(cross,'交会图')
+        self.cross_property=QComboBox();self.cross_property.addItems(['Vp','Vs','密度']);self.cross_property.currentIndexChanged.connect(self.draw_cross);row.addWidget(self.cross_property)
+        cross_style_btn=QPushButton('字体/样式…');cross_style_btn.clicked.connect(self.edit_cross_style);row.addWidget(cross_style_btn)
+        cross_copy_btn=QPushButton('复制图片');cross_copy_btn.setToolTip('复制交会图到剪贴板（≥300 DPI）');cross_copy_btn.clicked.connect(self.copy_cross_to_clipboard);row.addWidget(cross_copy_btn)
+        row.addStretch();box.addLayout(row)
+        self.canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.cross_toolbar=NavigationToolbar2QT(self.canvas,self);box.addWidget(self.cross_toolbar);box.addWidget(self.canvas,1);self.tabs.addTab(cross,'交会图')
+        from .plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, '_apply_cross_style_inplace')
         self.assumptions=QPlainTextEdit();self.assumptions.setReadOnly(True);self.tabs.addTab(self.assumptions,'本次输入与假设')
 
     def compact_plot_controls(self):
@@ -42,11 +50,49 @@ class LiveResultPane(QWidget):
         v.caption.hide();row=FlowLayout();v.layout().insertLayout(1,row)
         v.mode.setMaximumWidth(150);row.addWidget(v.mode);v.mode.show()
         menu=QMenu(v)
-        for text,slot in [('分道与曲线样式…',v.plot_settings),('图例设置…',v.edit_legends),('恢复图框布局',v.restore_layout)]:menu.addAction(text,slot)
+        for text,slot in [('分道与曲线样式…',v.plot_settings),('图例设置…',v.edit_legends),('字体/样式…',v.edit_plot_style),('复制高清图片 (≥300 DPI)',v.copy_to_clipboard),('恢复图框布局',v.restore_layout)]:menu.addAction(text,slot)
+        fm_act=menu.addAction('显示地层分层');fm_act.setCheckable(True);fm_act.setChecked(v.show_formations_cb.isChecked());fm_act.toggled.connect(v.show_formations_cb.setChecked)
         curves=menu.addAction('显示曲线列表');curves.setCheckable(True);curves.toggled.connect(v.list_toggle.setChecked)
         lock=menu.addAction('锁定图框比例');lock.setCheckable(True);lock.toggled.connect(v.lock.setChecked)
         button=QToolButton();button.setText('绘图设置');button.setMenu(menu);button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup);row.addWidget(button)
         v.fit_button.setText('适应窗口');row.addWidget(v.fit_button);v.fit_button.show();v.toolbar.setIconSize(QSize(18,18))
+
+    def _apply_cross_style_inplace(self, new_style):
+        from .plot_settings import apply_style_to_canvas
+        self.cross_style = apply_style_to_canvas(self.canvas, self.cross_style, new_style)
+
+    def edit_cross_style(self):
+        from .plot_settings import edit_figure_style
+        updated = edit_figure_style(self, self.cross_style, on_apply=self._apply_cross_style_inplace, title='交会图字体与样式设置')
+        if updated is not None:
+            self._apply_cross_style_inplace(updated)
+
+    def copy_cross_to_clipboard(self):
+        from .plot_settings import copy_figure_to_clipboard
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.cross_style)
+            self.status.setText(f'已复制交会图到剪贴板（{w} × {h} px，{dpi} DPI）。')
+        except Exception as exc:
+            QMessageBox.warning(self, '复制图片失败', str(exc))
+
+    def set_baseline_locked(self, locked: bool):
+        if locked:
+            if self.result is None or 'Depth' not in self.numeric:
+                self.baseline = None
+                return False
+            self.baseline = dict(
+                well=self.result['well'],
+                Depth=np.array(self.numeric['Depth'], dtype=float),
+                VP_RP=np.array(self.numeric.get('VP_RP', []), dtype=float),
+                VS_RP=np.array(self.numeric.get('VS_RP', []), dtype=float),
+                DEN_RP=np.array(self.numeric.get('DEN_RP', []), dtype=float),
+                metrics=deepcopy(self.result.get('metrics', {}).get('all', {})),
+            )
+        else:
+            self.baseline = None
+        if self.result is not None:
+            self.display(self.result)
+        return self.baseline is not None
 
     def eventFilter(self,watched,event):
         if event.type()==QEvent.Type.Resize and watched.size().toTuple()!=self.fit_dimensions:self.fit_timer.start()
@@ -64,12 +110,14 @@ class LiveResultPane(QWidget):
         self.status.setStyleSheet('color: #976018;')
 
     def clear(self):
-        self.result=None;self.numeric={};self.available_names=set();self.statistics.clear();self.viewer.reset();self.assumptions.clear()
+        self.result=None;self.numeric={};self.available_names=set();self.baseline=None;self.statistics.clear();self.viewer.reset();self.assumptions.clear()
         self.canvas.figure.clear();self.canvas.draw_idle();self.heading.setText('选择井与孔隙度，开始建模')
 
     def display(self,result):
         ratio=self.viewer.plot_box.ratio if self.result else 1.75
         scale=self.viewer.plot_box.scale if self.result else 1.
+        if self.baseline is not None and self.baseline.get('well')!=result['well']:
+            self.baseline=None
         hidden=self.available_names-{d['name'] for d in self.viewer.datasets} if self.result and self.result['well']==result['well'] else set()
         self.result=result;table=result['table'];self.numeric={}
         for i,column in enumerate(table['columns']):
@@ -80,12 +128,17 @@ class LiveResultPane(QWidget):
         self.status.setText(f"实时正演 · {p['sampled_rows']} / {p['total_rows']} 个样点"+('（抽样预览）' if sampled else '')+' · 尚未保存；完整成果请点击“计算并保存成果”。')
         self.status.setStyleSheet('color: #28648a;')
         stats=[]
+        base_m=(self.baseline or {}).get('metrics',{})
         for key,value in result['metrics']['all'].items():
-            stats.append(f"{key.upper()} RMSE {value['rmse']:.4g} {'g/cc' if key=='rho' else 'm/s'} (N={value['count']})")
+            delta=''
+            if key in base_m:
+                diff=value['rmse']-base_m[key]['rmse']
+                delta=f" (Δ{diff:+.3g})"
+            stats.append(f"{key.upper()} RMSE {value['rmse']:.4g}{delta} {'g/cc' if key=='rho' else 'm/s'} (N={value['count']})")
         self.statistics.setText('预览样点误差：'+'；'.join(stats) if stats else '尚未添加实测参考曲线；当前显示模型正演结果。')
         old={r['name']:r for r in self.viewer.setting_rows()};datasets=[];tracks={};z=self.numeric['Depth'];self.available_names=set()
         for track,(obs,model,label,unit) in enumerate([('vp','VP_RP','Vp','m/s'),('vs','VS_RP','Vs','m/s'),('rho','DEN_RP','密度','g/cc')],1):
-            for column,title,color in [(obs,'实测 '+label,'#263746'),(model,'模型 '+label,'#d4573e')]:
+            for column,title,color,lstyle in [(obs,'实测 '+label,'#263746','-'),(model,'模型 '+label,'#d4573e','-')]:
                 x=self.numeric[column]
                 if not np.isfinite(x).any():continue
                 self.available_names.add(title)
@@ -93,11 +146,19 @@ class LiveResultPane(QWidget):
                 breaks=np.asarray(p['breaks'].get('model' if column==model else obs,[]),int)
                 xx=np.insert(x,breaks,np.nan);zz=np.insert(z,breaks,np.nan)
                 datasets.append(dict(name=title,x=xx,z=zz,unit=unit,well=result['well'],source='interactive:'+result['well'],column=column,points=False))
-                tracks[title]=(track,color)
+                tracks[title]=(track,color,lstyle)
+            if self.baseline is not None and len(self.baseline.get(model,[]))==len(self.baseline['Depth']):
+                bx=self.baseline[model]
+                if np.isfinite(bx).any():
+                    btitle='参考基线 '+label
+                    self.available_names.add(btitle)
+                    if btitle not in hidden:
+                        datasets.append(dict(name=btitle,x=bx,z=self.baseline['Depth'],unit=unit,well=result['well'],source='baseline:'+result['well'],column=model,points=False))
+                        tracks[btitle]=(track,'#0f766e','--')
         self.viewer.render(datasets);rows=self.viewer.setting_rows()
         for row in rows:
             if row['name'] in old:row.update(old[row['name']])
-            else:row.update(track=tracks[row['name']][0],color=tracks[row['name']][1])
+            else:row.update(track=tracks[row['name']][0],color=tracks[row['name']][1],linestyle=tracks[row['name']][2])
         self.viewer.apply_plot_settings(rows);self.viewer.plot_box.ratio=ratio;self.viewer.plot_box.scale=scale;self.viewer.plot_box.refresh_size()
         self.fit_plot()
         self.viewer.caption.setText('实测与模型同道 · 可调整分道、样式和图例')
@@ -106,9 +167,11 @@ class LiveResultPane(QWidget):
 
     def reset_plot(self):
         if self.result:
-            self.available_names=set();self.viewer.datasets=[];self.viewer.curve_styles={};self.viewer.legend_settings={};self.display(self.result)
+            self.baseline=None;self.available_names=set();self.viewer.datasets=[];self.viewer.curve_styles={};self.viewer.legend_settings={};self.display(self.result)
 
     def draw_cross(self,*_):
+        from .plot_settings import reset_toolbar_dialogs
+        reset_toolbar_dialogs(self.cross_toolbar)
         figure=self.canvas.figure;figure.clear();ax=figure.add_subplot(111)
         obs,model,label=[('vp','VP_RP','Vp (m/s)'),('vs','VS_RP','Vs (m/s)'),('rho','DEN_RP','Density (g/cc)')][self.cross_property.currentIndex()]
         if obs in self.numeric:
@@ -117,7 +180,7 @@ class LiveResultPane(QWidget):
                 dots=ax.scatter(x[valid],y[valid],c=self.numeric['Depth'][valid],s=14,alpha=.8);figure.colorbar(dots,ax=ax,label='Depth (m)')
                 lo=min(x[valid].min(),y[valid].min());hi=max(x[valid].max(),y[valid].max());ax.plot([lo,hi],[lo,hi],'--',color='gray')
             else:ax.text(.5,.5,'补充相应实测曲线后显示交会图',ha='center',transform=ax.transAxes)
-        ax.set(xlabel='Measured '+label,ylabel='Model '+label);ax.grid(alpha=.2);apply_typography(figure,FigureStyle());self.canvas.draw_idle()
+        ax.set(xlabel='Measured '+label,ylabel='Model '+label);ax.grid(alpha=.2);apply_typography(figure,self.cross_style);self.canvas.draw_idle()
 
 
 class LiveWorkbench(QObject):
@@ -137,25 +200,68 @@ class LiveWorkbench(QObject):
         for text,slot in [('保存方案',p.save_scheme),('复制方案',p.copy_scheme),('删除所选方案',p.remove_scheme),('导入方案…',p.import_scheme),('导出方案…',p.export_scheme)]:menu.addAction(text,slot)
         manager=QToolButton();manager.setText('方案管理');manager.setMenu(menu);manager.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup);row.addWidget(manager);body.addLayout(row)
         row=QHBoxLayout();row.addWidget(p.saved_combo);p.saved_combo.show();load=QPushButton('载入');load.clicked.connect(p.load_saved);row.addWidget(load);body.addLayout(row)
+        tpl_row=QHBoxLayout();self.template_combo=QComboBox();self.template_combo.addItems(list(RESERVOIR_TEMPLATES))
+        self.template_combo.setToolTip('一键套用典型地质储层的矿物组合、骨架模型与流体初值（保留当前井和曲线映射）')
+        apply_tpl=QPushButton('套用地质模板');apply_tpl.clicked.connect(lambda:p.apply_template(self.template_combo.currentText()))
+        tpl_row.addWidget(QLabel('模板'));tpl_row.addWidget(self.template_combo,1);tpl_row.addWidget(apply_tpl);body.addLayout(tpl_row)
         basic=QWidget();box=QVBoxLayout(basic);form=QFormLayout();form.addRow('井',p.well);form.addRow('方案',p.name)
+        form.addRow('按地层选井段',p.formation_interval)
         interval=QHBoxLayout();interval.addWidget(p.zmin);interval.addWidget(QLabel('至'));interval.addWidget(p.zmax);form.addRow('井段（m）',interval);box.addLayout(form)
-        for widget in (p.well,p.name,p.zmin,p.zmax):widget.show()
+        for widget in (p.well,p.name,p.formation_interval,p.zmin,p.zmax):widget.show()
         box.addWidget(p.mapping);p.mapping.show()
-        self.more=QCheckBox('补充 Sw、TOC 和温压输入');self.more.toggled.connect(self.mapping_rows);box.addWidget(self.more)
+        opt_row=QHBoxLayout()
+        self.more=QCheckBox('补充 Sw、TOC 和温压输入');self.more.toggled.connect(self.mapping_rows);opt_row.addWidget(self.more)
+        opt_row.addStretch()
+        self.advanced_qc_btn=QPushButton('高级采样/空值设置…')
+        self.advanced_qc_btn.setToolTip('仅在混用不同采样率曲线或特殊空值阈值时需要调整（默认已自动清洗常规空值）')
+        self.advanced_qc_btn.clicked.connect(self.open_advanced_qc_dialog)
+        opt_row.addWidget(self.advanced_qc_btn)
+        box.addLayout(opt_row)
         self.defaults=QLabel('');self.defaults.setWordWrap(True);box.addWidget(self.defaults)
         self.add_section(body,'basic','基础输入',basic,True)
-        for index,key,title in [(1,'matrix','基质组成'),(2,'model','骨架与流体'),(0,'quality','深度匹配与质控'),(3,'calibration','敏感性与标定')]:
+        # Keep the QC widgets inside an on-demand Advanced dialog instead of cluttering the main sidebar.
+        self._quality_page=p.tabs.widget(0).takeWidget()
+        self._quality_page.setParent(self.legacy)
+        for index,key,title in [(1,'matrix','基质组成'),(2,'model','骨架与流体'),(3,'calibration','敏感性与标定')]:
             page=p.tabs.widget(index).takeWidget();self.add_section(body,key,title,page,False)
         body.addStretch();scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(editor);scroll.setMinimumWidth(380);self.editor=editor
         self.splitter.addWidget(scroll)
         right=QWidget();layout=QVBoxLayout(right);layout.setContentsMargins(4,4,4,4)
         row=FlowLayout();self.enabled=QCheckBox('自动更新');self.enabled.setChecked(True);self.enabled.toggled.connect(self.auto_changed);row.addWidget(self.enabled)
         refresh=QPushButton('刷新预览');refresh.clicked.connect(lambda:self.changed(force=True));row.addWidget(refresh)
-        self.result=LiveResultPane(p.owner);reset=QPushButton('恢复默认图');reset.clicked.connect(self.result.reset_plot);row.addWidget(reset);row.addWidget(QLabel('预览 ≤240 点 · 不自动保存'));layout.addLayout(row)
+        self.result=LiveResultPane(p.owner)
+        self.lock_baseline_btn=QPushButton('锁定参考基线');self.lock_baseline_btn.setCheckable(True)
+        self.lock_baseline_btn.setToolTip('锁定当前模型曲线为绿色虚线基线，继续拖动滑块修改孔隙纵横比/Sw/压力时直观对比前后差异')
+        self.lock_baseline_btn.toggled.connect(self._toggle_baseline)
+        row.addWidget(self.lock_baseline_btn)
+        reset=QPushButton('恢复默认图');reset.clicked.connect(self._reset_plot_and_baseline);row.addWidget(reset);row.addWidget(QLabel('预览 ≤240 点 · 不自动保存'));layout.addLayout(row)
         layout.addWidget(self.result,1);self.splitter.addWidget(right);self.splitter.setStretchFactor(1,1);self.splitter.setSizes([440,850])
         row=QHBoxLayout();p.run.setText('计算并保存成果');row.addWidget(p.run);p.run.show();row.addStretch();root.addLayout(row)
         root.addWidget(p.message);p.message.show();p.message.setMaximumHeight(45)
         self.mapping_rows();p.cal_mode.currentIndexChanged.connect(self.run_title)
+
+    def _toggle_baseline(self, checked):
+        ok=self.result.set_baseline_locked(bool(checked))
+        if checked and not ok:
+            self.lock_baseline_btn.blockSignals(True);self.lock_baseline_btn.setChecked(False);self.lock_baseline_btn.blockSignals(False)
+
+    def _reset_plot_and_baseline(self):
+        self.lock_baseline_btn.blockSignals(True);self.lock_baseline_btn.setChecked(False);self.lock_baseline_btn.blockSignals(False)
+        self.result.reset_plot()
+
+    def open_advanced_qc_dialog(self):
+        dialog=QDialog(self.panel);dialog.setWindowTitle('高级采样匹配与空值设置');dialog.resize(680,540)
+        lay=QVBoxLayout(dialog)
+        note=QLabel('常规单井测井曲线深度一致且导入时已自动清洗 -999.25/-9999 空值，一般无需修改此处；仅在混用不同采样间隔曲线时按需启用插值。')
+        note.setWordWrap(True);note.setStyleSheet('color: #475569; font-size: 11px;');lay.addWidget(note)
+        self._quality_page.setParent(dialog);self._quality_page.show();lay.addWidget(self._quality_page,1)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Close);buttons.rejected.connect(dialog.accept);lay.addWidget(buttons)
+        guard=WindowBoundsGuard(dialog)
+        try:
+            dialog.exec()
+        finally:
+            self._quality_page.setParent(self.legacy);self._quality_page.hide()
+            guard.detach();dialog.deleteLater()
 
     def add_section(self,layout,key,title,body,expanded):
         frame=QWidget();box=QVBoxLayout(frame);box.setContentsMargins(0,0,0,0)
@@ -277,7 +383,10 @@ class LiveWorkbench(QObject):
     def collect_state(self):return dict(enabled=self.enabled.isChecked(),expanded=[key for key,(button,_) in self.sections.items() if button.isChecked()])
 
     def populate(self,cfg):
-        self.shutdown();self.result.clear();self.enabled.blockSignals(True);self.enabled.setChecked(cfg.get('enabled',True));self.enabled.blockSignals(False)
+        self.shutdown();self.result.clear()
+        if hasattr(self,'lock_baseline_btn'):
+            self.lock_baseline_btn.blockSignals(True);self.lock_baseline_btn.setChecked(False);self.lock_baseline_btn.blockSignals(False)
+        self.enabled.blockSignals(True);self.enabled.setChecked(cfg.get('enabled',True));self.enabled.blockSignals(False)
         for key,(button,_) in self.sections.items():button.setChecked(key in cfg.get('expanded',['basic']))
         self.wire();self.changed()
 

@@ -18,7 +18,7 @@ def same_relation(a,b,resolve):
 
 def removable(record):
     if record.get('group'):return False
-    return any(key in record for key in ('relation_id','time_depth','well_time_depth','basin_root','well','curve','asset','horizon','layer','model','result','seismic_source','extra_volume','batch','plane_attribute','section_view','plane_map_view'))
+    return any(key in record for key in ('relation_id','time_depth','well_time_depth','well_formations','basin_root','well','curve','asset','horizon','layer','model','result','seismic_source','extra_volume','batch','plane_attribute','section_view','plane_map_view'))
 
 
 def plan_removal(project,record,layers):
@@ -67,6 +67,10 @@ def plan_removal(project,record,layers):
         for well in pd['wells']:
             if well['name']==record['well']:well.pop('time_depth_id',None)
         effects['spatial']=True
+    elif record.get('well_formations'):
+        for well in pd['wells']:
+            if well['name']==record['well']:well.pop('formations',None)
+        effects['messages'].append('清除井 '+record['well']+' 的地层分层记录；不影响 1D 盆地模拟已保存配置')
     elif record.get('basin_root'):
         bname=record.get('basin_well','')
         bm=cfg.setdefault('basin_modeling',{})

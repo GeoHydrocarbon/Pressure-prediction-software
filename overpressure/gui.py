@@ -50,6 +50,8 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.epoch_records = []
         self.cv_fold = 0; self.cv_folds = 0
         self.setWindowTitle(f"超压预测软件 · 开发版 {__version__}")
+        self.setAcceptDrops(True)
+        self._dirty = False
         self.resize(1140, 860)
         self.actions = []
         self.geometry_process = None; self.geometry_signature = None; self.geometry_generation = 0;self.geometry_confirmed_signature=None
@@ -390,21 +392,51 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             temp.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
             temp.replace(self.project.path)
             self.settings = cfg; self.project = load_project(self.project.path)
+            self._set_dirty(False)
+            self._record_recent_project(self.project.path)
             self.status.setText("项目设置已保存。")
             return True
         except Exception as exc:
             QMessageBox.warning(self, "设置需要修改", str(exc)); return False
 
+    def _set_dirty(self, dirty: bool):
+        self._dirty = bool(dirty)
+        suffix = " *" if self._dirty else ""
+        self.setWindowTitle(f"超压预测软件 · 开发版 {__version__} · {self.project.path.stem}{suffix}")
+
+    def _record_recent_project(self, path):
+        from .preferences import add_recent_project
+        try:
+            add_recent_project(path)
+            if hasattr(self, "shell"):
+                self.shell.refresh_recent_projects()
+        except OSError:
+            pass
+
+    def open_project_path(self, path):
+        if not self.can_switch_project():
+            return False
+        try:
+            project = load_project(path)
+            from .algorithms.registry import get_algorithm
+            get_algorithm(project.settings["algorithm"]["name"]).require_available()
+            self.project = project
+            self.settings = deepcopy(project.settings)
+            self.populate()
+            self._set_dirty(False)
+            self._record_recent_project(self.project.path)
+            self.shell.workspace.show_map()
+            self.status.setText(f"已打开项目：{self.project.path.name}")
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self, "无法打开项目", str(exc))
+            return False
+
     def open_project(self):
         if not self.can_switch_project():return
         path, _ = QFileDialog.getOpenFileName(self, "打开项目", str(self.project.path.parent), "项目文件 (*.yaml *.yml)")
         if path:
-            try:
-                project = load_project(path)
-                from .algorithms.registry import get_algorithm
-                get_algorithm(project.settings["algorithm"]["name"]).require_available()
-                self.project = project; self.settings = deepcopy(project.settings); self.populate();self.shell.workspace.show_map()
-            except Exception as exc: QMessageBox.warning(self, "无法打开项目", str(exc))
+            self.open_project_path(path)
 
     def new_project(self):
         if not self.can_switch_project():return
@@ -420,7 +452,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             cfg['time_depth']=dict(method='polynomial',coefficients=[0.,1000.],time_unit='s',time_convention='twt',depth_unit='m',table_file='')
             cfg['well_prediction'].update(well_files=[],well_imports=[],measurement_files=[],measurement_imports=[],library_wells=[],use_library=True,independence_confirmed=False)
             target=Path(path).resolve();target.write_text(yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False),encoding='utf-8')
-            self.project=load_project(target);self.settings=deepcopy(self.project.settings);self.populate();self.shell.workspace.show_map()
+            self.project=load_project(target);self.settings=deepcopy(self.project.settings);self.populate();self._set_dirty(False);self._record_recent_project(target);self.shell.workspace.show_map()
         except Exception as exc:QMessageBox.warning(self,'无法新建项目',str(exc))
 
     def save_project_as(self):
@@ -440,7 +472,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
                 return value
             cfg=absolute(cfg);target=Path(path).resolve();cfg['name']=target.stem
             target.write_text(yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False),encoding='utf-8')
-            self.project=load_project(target);self.settings=deepcopy(self.project.settings);self.populate();self.shell.workspace.show_map()
+            self.project=load_project(target);self.settings=deepcopy(self.project.settings);self.populate();self._set_dirty(False);self._record_recent_project(target);self.shell.workspace.show_map()
         except Exception as exc:QMessageBox.warning(self,'无法另存项目',str(exc))
 
     def check_time_depth(self):
@@ -590,31 +622,117 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         if self.process is not None:
             self.cancel_task()
             self.status.setText("请等待当前任务结束后关闭窗口。"); event.ignore()
-        else:
-            from .well_seismic_dialog import WellSeismicDialog
-            for dialog in self.findChildren(WellSeismicDialog):dialog.cancel_work(quiet=True)
-            from .plane_attribute_dialog import PlaneAttributeDialog
-            for dialog in self.findChildren(PlaneAttributeDialog):dialog.stop()
-            self.rock_physics.stop()
-            self.basin_modeling.stop()
-            if self.shell.view_save_timer.isActive():self.shell.save_view_state()
-            self.shell.timer.stop()
-            self.shell.workspace.shutdown()
-            self.library.stop();self.shell.curve_viewer.stop()
-            self.train_files.stop_worker();self.well_prediction.log_files.stop_worker();self.well_prediction.point_files.stop_worker()
-            self.geometry_timer.stop()
-            proc=self.geometry_process; self.geometry_process=None
-            if proc is not None:
-                if proc.state()!=QProcess.ProcessState.NotRunning:proc.kill();proc.waitForFinished(1000)
-                proc.deleteLater()
-            self.slices.shutdown(); event.accept()
+            return
+        if not self._confirm_unsaved_if_needed("退出软件"):
+            event.ignore()
+            return
+        from .well_seismic_dialog import WellSeismicDialog
+        for dialog in self.findChildren(WellSeismicDialog):dialog.cancel_work(quiet=True)
+        from .plane_attribute_dialog import PlaneAttributeDialog
+        for dialog in self.findChildren(PlaneAttributeDialog):dialog.stop()
+        self.rock_physics.stop()
+        self.basin_modeling.stop()
+        if self.shell.view_save_timer.isActive():self.shell.save_view_state()
+        self.shell.stop_update_worker()
+        self.shell.timer.stop()
+        self.shell.workspace.shutdown()
+        self.library.stop();self.shell.curve_viewer.stop()
+        self.train_files.stop_worker();self.well_prediction.log_files.stop_worker();self.well_prediction.point_files.stop_worker()
+        self.geometry_timer.stop()
+        proc=self.geometry_process; self.geometry_process=None
+        if proc is not None:
+            if proc.state()!=QProcess.ProcessState.NotRunning:proc.kill();proc.waitForFinished(1000)
+            proc.deleteLater()
+        self.slices.shutdown(); event.accept()
+
+    def _confirm_unsaved_if_needed(self, action_label: str) -> bool:
+        if not getattr(self, "_dirty", False):
+            return True
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return True
+        ans = QMessageBox.question(
+            self,
+            "未保存的更改",
+            f"当前项目有尚未保存的修改，是否在{action_label}前保存？",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if ans == QMessageBox.StandardButton.Cancel:
+            return False
+        if ans == QMessageBox.StandardButton.Save:
+            return bool(self.save_settings())
+        return True
+
+    def dragEnterEvent(self, event):
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            supported = {".yaml", ".yml", ".sgy", ".segy", ".xlsx", ".xls", ".csv", ".txt", ".las"}
+            for url in mime.urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in supported:
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return
+        paths = [Path(u.toLocalFile()) for u in mime.urls() if u.isLocalFile() and Path(u.toLocalFile()).is_file()]
+        if not paths:
+            return
+        event.acceptProposedAction()
+        self.handle_dropped_files(paths)
+
+    def handle_dropped_files(self, paths):
+        from PySide6.QtWidgets import QInputDialog
+        yamls = [p for p in paths if p.suffix.lower() in (".yaml", ".yml")]
+        segys = [p for p in paths if p.suffix.lower() in (".sgy", ".segy")]
+        tables = [p for p in paths if p.suffix.lower() in (".xlsx", ".xls", ".csv", ".txt", ".las")]
+        if yamls:
+            self.open_project_path(yamls[0])
+            return
+        if segys:
+            for p in segys:
+                label = p.stem
+                if not any(Path(item["path"]).resolve() == p.resolve() for item in self.shell.extra_volumes):
+                    self.shell.extra_volumes.append(dict(path=str(p.resolve()), label=label, unit="Amplitude"))
+            self.shell.signature = None
+            self.shell.refresh_tree()
+            self.shell.open_map_source(str(segys[0].resolve()))
+            self.status.setText(f"已拖入地震体：{segys[0].name}")
+            return
+        if tables:
+            choices = ["导入为井与测井曲线", "导入为实测压力点", "导入为地层分层表 (Tops)", "载入为 1D 盆地模拟输入表"]
+            choice, ok = QInputDialog.getItem(
+                self,
+                "拖拽导入数据",
+                f"检测到 {len(tables)} 个表格文件（如 {tables[0].name}），请选择导入用途：",
+                choices,
+                0,
+                False,
+            )
+            if not ok:
+                return
+            if choice == choices[0]:
+                self.library.import_file_paths([str(p.resolve()) for p in tables], measured=False)
+            elif choice == choices[1]:
+                self.library.import_file_paths([str(p.resolve()) for p in tables], measured=True)
+            elif choice == choices[2]:
+                self.shell.import_well_formations(file_path=tables[0])
+            else:
+                self.shell.show_page(9)
+                try:
+                    self.basin_modeling.import_excel(tables[0])
+                    self.status.setText(f"已载入 1D 盆地模拟数据：{tables[0].name}")
+                except Exception as exc:
+                    QMessageBox.warning(self, "无法导入 1D 盆地模拟表", str(exc))
 
     def can_switch_project(self):
         if self.rock_physics.process is not None:
             QMessageBox.information(self,'正在计算','请等待岩石物理计算完成，或先取消计算，再切换项目。');return False
         if self.basin_modeling.process is not None:
             QMessageBox.information(self,'正在计算','请等待 1D 盆地模拟计算完成，或先取消计算，再切换项目。');return False
-        return True
+        return self._confirm_unsaved_if_needed("切换项目")
 
     def rock_physics_completed(self,path,result):
         self.shell.register_result(dict(artifact='rock_physics',path=path,smoke=False))
@@ -644,6 +762,29 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             self.shell.refresh_tree()
         except Exception as exc:
             self.log.appendPlainText('1D 盆地模拟配置保存失败：'+str(exc))
+
+    def register_basin_curves_to_library(self, well_name: str, curve_refs: list[dict], *, open_viewer: bool = True) -> list[dict]:
+        """Register 1D basin modeling present-day depth curves into the project WellLibrary for overlay comparison."""
+        from .well_library import merge_wells
+        well_name = str(well_name or "BasinWell").strip() or "BasinWell"
+        entry = {"name": well_name, "curves": list(curve_refs), "_training_default": False}
+        self.library.wells = merge_wells(self.library.wells, [entry])
+        self.library.active = True
+        self.library.refresh(self.library.checked(self.library.well_list), self.library.checked(self.library.feature_list) or list(FEATURES))
+        self.shell.persist_workspace()
+        self.shell.signature = None
+        self.shell.refresh_tree()
+        self.status.setText(f"已将 {well_name} 的 1D 盆地模拟曲线（{len(curve_refs)} 条）注册到项目井库，可在井曲线窗口同图对比。")
+        if open_viewer:
+            well_obj = next((w for w in self.library.wells if w["name"] == well_name), None)
+            if well_obj is not None:
+                preferred = [c for c in well_obj["curves"] if c["name"] in ("Pp", "Pp_pred", "Pp_eaton", "Pp_basin")]
+                if not preferred:
+                    preferred = [c for c in well_obj["curves"] if c["name"] in ("Pp_basin", "Temp_basin", "EasyRo_basin")]
+                if preferred:
+                    self.shell.show_page(0)
+                    self.shell.curve_viewer.show_curves(well_name, preferred, overlay=True)
+        return curve_refs
 
 
 def configure_application(app):

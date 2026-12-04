@@ -96,7 +96,7 @@ class QuickPlotDialog(QDialog):
         self.plot_style = default_basin_figure_style(
             width_cm=w_in * 2.54,
             height_cm=h_in * 2.54,
-            dpi=220,
+            dpi=300,
         )
         apply_figure_style(figure, self.plot_style)
 
@@ -106,6 +106,10 @@ class QuickPlotDialog(QDialog):
         style_btn = QPushButton("字体/样式…")
         style_btn.clicked.connect(self.choose_plot_style)
         top_row.addWidget(style_btn)
+        copy_btn = QPushButton("复制图片")
+        copy_btn.setToolTip("复制当前高清图件到剪贴板（≥300 DPI）")
+        copy_btn.clicked.connect(self.copy_to_clipboard)
+        top_row.addWidget(copy_btn)
         export_btn = QPushButton("导出高清图件…")
         export_btn.clicked.connect(self.choose_export)
         top_row.addWidget(export_btn)
@@ -125,7 +129,17 @@ class QuickPlotDialog(QDialog):
 
         self.aspect_preview.set_plot_size(w_in * 2.54, h_in * 2.54)
         self.canvas.draw_idle()
+        from ..plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, "apply_plot_style_inplace")
         self.screen_guard = WindowBoundsGuard(self)
+
+    def copy_to_clipboard(self) -> None:
+        from ..plot_settings import copy_figure_to_clipboard
+        try:
+            copy_figure_to_clipboard(self.canvas, self.plot_style)
+        except Exception as exc:
+            QMessageBox.warning(self, "复制图片失败", str(exc))
 
     def apply_plot_style_inplace(self, new_style: FigureStyle) -> None:
         self.plot_style = apply_basin_style_inplace(
@@ -140,7 +154,7 @@ class QuickPlotDialog(QDialog):
             self,
             self.plot_style,
             on_apply=self.apply_plot_style_inplace,
-            default_style=default_basin_figure_style(*self._default_size_cm, dpi=220),
+            default_style=default_basin_figure_style(*self._default_size_cm, dpi=300),
         )
         if updated is not None:
             self.apply_plot_style_inplace(updated)
@@ -370,19 +384,27 @@ class SpreadsheetTable(QTableWidget):
                     new_r = self.rowCount()
                     self.insertRow(new_r)
                     self.apply_row_formatting(new_r)
-                cells = line.split("\t")
+                if "\t" in line:
+                    cells = line.split("\t")
+                elif self.columnCount() > 1 and ("," in line or "，" in line):
+                    cells = [part for part in line.replace("，", ",").split(",")]
+                else:
+                    cells = [line]
                 for dc, val in enumerate(cells):
                     c = start_c + dc
                     if c >= self.columnCount() or c in self.readonly_cols:
                         continue
+                    cleaned = val.strip()
+                    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+                        cleaned = cleaned[1:-1].replace('""', '"').strip()
                     item = self.item(r, c)
                     if item is not None and not (item.flags() & Qt.ItemFlag.ItemIsEditable):
                         continue
                     if item is None:
-                        item = self.make_item(val.strip(), c)
+                        item = self.make_item(cleaned, c)
                         self.setItem(r, c, item)
                     else:
-                        item.setText(val.strip())
+                        item.setText(cleaned)
                     pasted += 1
         finally:
             self.blockSignals(False)

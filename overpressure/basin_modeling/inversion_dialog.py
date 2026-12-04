@@ -333,6 +333,8 @@ class ThermalCalibrationInversionDialog(QDialog):
         self.param_table.verticalHeader().setDefaultSectionSize(26)
         self.param_table.setMaximumHeight(165)
         self.param_table.setAlternatingRowColors(True)
+        from .widgets import install_table_copy_shortcut
+        install_table_copy_shortcut(self.param_table)
         right.addWidget(self.param_table, 1)
 
         splitter.addWidget(right_widget)

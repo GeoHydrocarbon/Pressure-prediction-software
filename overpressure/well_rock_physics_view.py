@@ -29,19 +29,26 @@ class WellRockPhysicsResultView(QWidget):
         layout=QVBoxLayout(self);layout.addWidget(QLabel(self.result['title']))
         summary=self.result['summary'];layout.addWidget(QLabel(f"建模 {summary['modeled_rows']} / {summary['rows']} 个样本；无效 {summary['invalid_rows']} 个。原始曲线保留。"))
         row=FlowLayout()
-        for title,slot in [('重新编辑 / 使用标定参数',self.edit_scheme),('保存成果曲线到井',self.choose_attach),('恢复默认对比图',self.reset_tracks),('保存当前图件设置',self.save_plot_state),('导出当前图件…',self.export_plot)]:
+        for title,slot in [('重新编辑 / 使用标定参数',self.edit_scheme),('保存成果曲线到井',self.choose_attach),('复制图片',self.copy_to_clipboard),('字体/样式…',self.edit_plot_style),('恢复默认对比图',self.reset_tracks),('保存当前图件设置',self.save_plot_state),('导出当前图件…',self.export_plot)]:
             button=QPushButton(title);button.clicked.connect(slot);row.addWidget(button)
         layout.addLayout(row);self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
         self.viewer=CurveViewer(owner);self.tabs.addTab(self.viewer,'测井综合对比');self.make_tracks()
         self.cross=QWidget();box=QVBoxLayout(self.cross);row=QHBoxLayout();self.x=QComboBox();self.y=QComboBox();self.color=QComboBox();self.color.addItem('不着色','')
         for name in self.numeric:self.x.addItem(name);self.y.addItem(name);self.color.addItem(name,name)
         for label,widget in [('横轴',self.x),('纵轴',self.y),('着色',self.color)]:row.addWidget(QLabel(label));row.addWidget(widget)
-        box.addLayout(row);self.cross_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));box.addWidget(NavigationToolbar2QT(self.cross_canvas,self));box.addWidget(self.cross_canvas,1)
+        box.addLayout(row);self.cross_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.cross_toolbar=NavigationToolbar2QT(self.cross_canvas,self);box.addWidget(self.cross_toolbar);box.addWidget(self.cross_canvas,1)
         self.tabs.addTab(self.cross,'交会图');self.x.setCurrentText('vp');self.y.setCurrentText('VP_RP');self.color.setCurrentIndex(self.color.findData('Depth'))
         for combo in (self.x,self.y,self.color):combo.currentIndexChanged.connect(self.draw_cross)
         self.draw_cross()
-        self.scan_page=QWidget();box=QVBoxLayout(self.scan_page);self.scan_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));box.addWidget(NavigationToolbar2QT(self.scan_canvas,self));box.addWidget(self.scan_canvas,1)
+        self.scan_page=QWidget();box=QVBoxLayout(self.scan_page);self.scan_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.scan_toolbar=NavigationToolbar2QT(self.scan_canvas,self);box.addWidget(self.scan_toolbar);box.addWidget(self.scan_canvas,1)
         self.scan_table=QTableWidget();box.addWidget(self.scan_table);self.tabs.addTab(self.scan_page,'敏感性 / 标定');self.draw_scan()
+        from .reservoir_avo_view import ReservoirAvoWorkbench
+        self.reservoir_avo=ReservoirAvoWorkbench(owner=owner,result=self.result,result_path=self.path,standalone=False)
+        self.tabs.addTab(self.reservoir_avo,'储层与 AVO 分析')
+        from .plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.cross_canvas)
+        install_hover_cursor(self.scan_canvas)
+        register_plot_style_target(self, '_apply_style_inplace')
         self.data=RockPhysicsResultView(self.path,self.result);self.tabs.addTab(self.data,'结果表与数据导出')
         report=QPlainTextEdit();report.setReadOnly(True)
         labels=dict(all='全建模区间（含标定样本）',before='初始模型，全区间',calibration='实际标定样本',validation='独立验证区间')
@@ -79,6 +86,8 @@ class WellRockPhysicsResultView(QWidget):
         self.viewer.datasets=[];self.viewer.curve_styles={};self.viewer.legend_settings={};self.make_tracks()
 
     def draw_cross(self):
+        from .plot_settings import reset_toolbar_dialogs
+        reset_toolbar_dialogs(self.cross_toolbar)
         figure=self.cross_canvas.figure;figure.clear();ax=figure.add_subplot(111)
         x=self.numeric.get(self.x.currentText());y=self.numeric.get(self.y.currentText())
         if x is None or y is None:return
@@ -92,6 +101,8 @@ class WellRockPhysicsResultView(QWidget):
         apply_typography(figure,self.style);self.cross_canvas.draw_idle()
 
     def draw_scan(self):
+        from .plot_settings import reset_toolbar_dialogs
+        reset_toolbar_dialogs(self.scan_toolbar)
         c=self.result['calibration'];history=c.get('scan',[]);figure=self.scan_canvas.figure;figure.clear();ax=figure.add_subplot(111)
         if not history:
             ax.text(.5,.5,'本次为正演，未执行参数标定',ha='center',transform=ax.transAxes)
@@ -113,6 +124,38 @@ class WellRockPhysicsResultView(QWidget):
         if panel.process is not None:self.status.setText('请等待当前岩石物理任务完成或取消后再编辑。');return
         panel.workflow.set_scheme(deepcopy(self.result['parameters']['adopted_scheme']));panel.workflow_tabs.setCurrentIndex(0);self.owner.shell.show_page(8)
 
+    def _apply_style_inplace(self, new_style):
+        from .plot_settings import apply_style_to_canvas
+        self.style = apply_style_to_canvas(self.cross_canvas, self.style, new_style)
+        apply_style_to_canvas(self.scan_canvas, self.style, new_style)
+        self.viewer._apply_plot_style_inplace(new_style)
+        if hasattr(self, 'reservoir_avo'):
+            self.reservoir_avo._apply_style_inplace(new_style)
+
+    def edit_plot_style(self):
+        from .plot_settings import edit_figure_style
+        updated = edit_figure_style(self, self.style, on_apply=self._apply_style_inplace, title='岩石物理成果图字体与样式设置')
+        if updated is not None:
+            self._apply_style_inplace(updated)
+
+    def copy_to_clipboard(self):
+        from .plot_settings import copy_figure_to_clipboard
+        current = self.tabs.currentWidget()
+        if current is getattr(self, 'reservoir_avo', None):
+            self.reservoir_avo.copy_current_plot()
+            self.status.setText(self.reservoir_avo.info_label.text())
+            return
+        idx = self.tabs.currentIndex()
+        canvas = self.viewer.canvas if idx == 0 else self.cross_canvas if idx == 1 else self.scan_canvas if idx == 2 else None
+        if canvas is None:
+            self.status.setText('请先切换到绘图标签页再复制图片。')
+            return
+        try:
+            w, h, dpi = copy_figure_to_clipboard(canvas, self.style)
+            self.status.setText(f'已复制高清图件到剪贴板（{w} × {h} px，{dpi} DPI）。')
+        except Exception as exc:
+            QMessageBox.warning(self, '复制图片失败', str(exc))
+
     def attach(self,selection):
         if self.owner is None:raise ValueError('请从项目窗口保存成果曲线')
         from .rock_physics.well_results import attach_curves
@@ -129,7 +172,7 @@ class WellRockPhysicsResultView(QWidget):
         suffix=re.sub(r'[^\w\u4e00-\u9fff-]+','_',self.result['scheme_name'])
         existing={c['name'] for w in getattr(getattr(self.owner,'library',None),'wells',[]) if w['name']==self.result['well'] for c in w['curves']}
         for row,column in enumerate(OUTPUT_UNITS):
-            item=QTableWidgetItem(column);item.setFlags((item.flags()|Qt.ItemFlag.ItemIsUserCheckable)&~Qt.ItemFlag.ItemIsEditable);item.setCheckState(Qt.CheckState.Checked if column in ('VP_RP','VS_RP','DEN_RP') else Qt.CheckState.Unchecked);table.setItem(row,0,item)
+            item=QTableWidgetItem(column);item.setFlags((item.flags()|Qt.ItemFlag.ItemIsUserCheckable)&~Qt.ItemFlag.ItemIsEditable);item.setCheckState(Qt.CheckState.Checked if column in ('VP_RP','VS_RP','DEN_RP','AC_RP','IP_RP') else Qt.CheckState.Unchecked);table.setItem(row,0,item)
             name=column+'_'+suffix;base=name;counter=2
             while name in existing:name=base+'_'+str(counter);counter+=1
             table.setItem(row,1,QTableWidgetItem(name))
@@ -160,6 +203,10 @@ class WellRockPhysicsResultView(QWidget):
         except Exception as exc:self.status.setText('图件设置未恢复：'+str(exc))
 
     def export_plot(self):
+        if self.tabs.currentWidget() is getattr(self, 'reservoir_avo', None):
+            self.reservoir_avo.export_current_plot()
+            self.status.setText(self.reservoir_avo.info_label.text())
+            return
         path,_=QFileDialog.getSaveFileName(self,'导出当前图件',str(self.path/'well_rock_physics.png'),'PNG (*.png);;PDF (*.pdf);;SVG (*.svg)')
         if not path:return
         figure=self.cross_canvas.figure if self.tabs.currentWidget() is self.cross else self.scan_canvas.figure if self.tabs.currentWidget() is self.scan_page else self.viewer.canvas.figure

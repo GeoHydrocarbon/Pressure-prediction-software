@@ -532,7 +532,7 @@ class BasinCustomGraphView(QWidget):
         self.obs_bht_temp = obs_bht_temp
         self.result_no_sekiguchi = result_no_sekiguchi
         self.current_figure: Figure | None = None
-        self.plot_style = default_basin_figure_style(width_cm=24.0, height_cm=15.0, dpi=200)
+        self.plot_style = default_basin_figure_style(width_cm=24.0, height_cm=15.0, dpi=300)
         self._default_size_cm: tuple[float, float] = (24.0, 15.0)
         self._style_customized = False
 
@@ -558,6 +558,11 @@ class BasinCustomGraphView(QWidget):
         self.style_btn.setMinimumHeight(24)
         self.style_btn.clicked.connect(self.choose_plot_style)
         top.addWidget(self.style_btn)
+        self.copy_btn = QPushButton("复制图片")
+        self.copy_btn.setMinimumHeight(24)
+        self.copy_btn.setToolTip("复制当前高清图件到剪贴板（≥300 DPI）")
+        self.copy_btn.clicked.connect(self.copy_to_clipboard)
+        top.addWidget(self.copy_btn)
         export_btn = QPushButton("导出图件…")
         export_btn.setMinimumHeight(24)
         export_btn.clicked.connect(self.choose_export_figure)
@@ -591,7 +596,25 @@ class BasinCustomGraphView(QWidget):
         self.status_label.setStyleSheet("color: #475569; font-size: 11px;")
         layout.addWidget(self.status_label)
 
+        from ..plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas, value_provider=self._hover_readout)
+        register_plot_style_target(self, "apply_plot_style_inplace")
+
         self.redraw()
+
+    def _hover_readout(self, ax, x: float, y: float) -> str | None:
+        from .widgets import format_basin_burial_hover
+        if self.graph_kind == "burial" and self.canvas.figure.axes and ax is self.canvas.figure.axes[0]:
+            return format_basin_burial_hover(self.result, x, y)
+        return None
+
+    def copy_to_clipboard(self) -> None:
+        from ..plot_settings import copy_figure_to_clipboard
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.plot_style)
+            self.status_label.setText(f"已复制高清图件到剪贴板（{w} × {h} px，{dpi} DPI），可直接 Ctrl+V 粘贴。")
+        except Exception as exc:
+            QMessageBox.warning(self, "复制图片失败", str(exc))
 
     def build_figure(self, dpi: int = 110) -> Figure:
         if self.graph_kind == "burial":
@@ -625,7 +648,7 @@ class BasinCustomGraphView(QWidget):
             self,
             self.plot_style,
             on_apply=self.apply_plot_style_inplace,
-            default_style=default_basin_figure_style(*self._default_size_cm, dpi=200),
+            default_style=default_basin_figure_style(*self._default_size_cm, dpi=300),
         )
         if updated is not None:
             self.apply_plot_style_inplace(updated)
@@ -654,7 +677,7 @@ class BasinCustomGraphView(QWidget):
     def export_figure(self, target_path: str | Path, dpi: int | None = None) -> Path:
         path = Path(target_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        out_dpi = int(dpi or self.plot_style.dpi or 200)
+        out_dpi = int(dpi or self.plot_style.dpi or 300)
         fig = self.canvas.figure if (self.current_figure is not None and self.canvas.figure.axes) else self.build_figure(dpi=out_dpi)
         old_dpi = fig.dpi
         try:

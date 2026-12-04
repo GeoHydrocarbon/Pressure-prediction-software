@@ -52,6 +52,8 @@ def polish_layouts(root):
         else: layout.setContentsMargins(0,0,0,0)
     for card in root.findChildren(Card): card.prepare()
     for edit in root.findChildren(QLineEdit):
+        if edit.property("preserveSizePolicy") or (edit.minimumWidth() > 0 and edit.minimumWidth() == edit.maximumWidth()):
+            continue
         edit.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
         edit.setMinimumWidth(80)
     for combo in root.findChildren(QComboBox):
@@ -59,6 +61,8 @@ def polish_layouts(root):
         combo.setMinimumContentsLength(7)
         combo.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
     for spin in root.findChildren(QAbstractSpinBox):
+        if spin.property("preserveSizePolicy") or (spin.minimumWidth() > 0 and spin.minimumWidth() == spin.maximumWidth()):
+            continue
         spin.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
     for label in root.findChildren(QLabel):
         if label.objectName() not in ('title','cardTitle','heading','statusMessage','projectPath'):

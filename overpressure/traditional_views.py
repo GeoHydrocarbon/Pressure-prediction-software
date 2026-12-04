@@ -53,7 +53,8 @@ class TraditionalResultView(QWidget):
         self.pick.setVisible(self.is_trend)
         self.pick.setToolTip('横坐标为深度（m），纵坐标为 LN(AC [us/ft])。取完两点后仍需在模块内明确采用。')
         row.addWidget(self.pick)
-        for title, callback in [('绘图设置…', self.plot_settings), ('导出图件…', self.export_plot),
+        for title, callback in [('绘图设置…', self.plot_settings), ('复制图片', self.copy_to_clipboard),
+                                ('导出图件…', self.export_plot),
                                 ('导出数据…', self.export_data), ('成果目录', self.open_folder)]:
             button = QPushButton(title)
             button.clicked.connect(callback)
@@ -78,7 +79,18 @@ class TraditionalResultView(QWidget):
         self.mode.currentIndexChanged.connect(self.redraw)
         self.pick.toggled.connect(self.pick_toggled)
         self.canvas.mpl_connect('button_press_event',self.pick_point)
+        from .plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, '_apply_style_inplace')
         self.redraw()
+
+    def copy_to_clipboard(self):
+        from .plot_settings import copy_figure_to_clipboard
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.style)
+            self.note.setText(f'已复制高清图件到剪贴板（{w} × {h} px，{dpi} DPI）。')
+        except Exception as exc:
+            QMessageBox.warning(self, '复制图片失败', str(exc))
 
     def pick_toggled(self,on):
         self.pending_points=[]
@@ -137,13 +149,18 @@ class TraditionalResultView(QWidget):
             figure=eaton_figure(frame,points,name,self.style)
             flagged=int(frame.quality_flags.fillna('').ne('').sum())
             self.note.setText(f"有效预测 {int(frame.prediction_valid.sum()):,} 点；标记 {flagged:,} 点。原始计算结果未按压力系数范围裁剪；压力系数 = 预测压力 / 静水压力。")
-        old=self.canvas.figure;old.clear();self.canvas.figure=figure;figure.set_canvas(self.canvas)
-        self.toolbar.update();self.canvas.draw_idle()
+        from .plot_settings import replace_canvas_figure
+        replace_canvas_figure(self.canvas, self.toolbar, figure)
+
+    def _apply_style_inplace(self, new_style):
+        from .plot_settings import apply_style_to_canvas
+        self.style = apply_style_to_canvas(self.canvas, self.style, new_style)
 
     def plot_settings(self):
         from .plot_settings import edit_figure_style
-        style=edit_figure_style(self,self.style)
-        if style is not None:self.style=style;self.redraw()
+        style = edit_figure_style(self, self.style, on_apply=self._apply_style_inplace)
+        if style is not None:
+            self._apply_style_inplace(style)
 
     def export_plot(self):
         if self.stack.currentIndex()==1:return

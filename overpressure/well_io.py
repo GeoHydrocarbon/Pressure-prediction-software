@@ -6,9 +6,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ALIASES={'well':['井','井名','井号','well','wellname','wellid'],'Depth':['Depth','深度','井深','测点深度','测深','MD','DEPT','TVD'],
-         'AC':['AC','DT','声波时差'],'DEN':['DEN','RHOB','密度'],'Ip':['Ip','纵波阻抗','波阻抗'],
-         'Pp':['Pp','压力','实测压力','孔隙压力','pressure']}
+ALIASES={
+    'well':['井','井名','井号','well','wellname','wellid','uwi','api'],
+    'Depth':['Depth','深度','井深','测点深度','测深','垂深','MD','DEPT','TVD','TVDSS','DEPTH_M'],
+    'AC':['AC','DT','DTC','DTCO','DT_P','SONIC','声波','声波时差','纵波时差'],
+    'DEN':['DEN','RHOB','RHOZ','ZDEN','BDEN','DENSITY','密度','体积密度'],
+    'Ip':['Ip','AI','IMP','PIMP','纵波阻抗','波阻抗','声阻抗'],
+    'Pp':['Pp','PORE_PRESSURE','POREPRESSURE','PRESSURE','FP','压力','实测压力','孔隙压力','地层压力','实测地层压力'],
+}
 
 
 def infer_columns(headers,current):

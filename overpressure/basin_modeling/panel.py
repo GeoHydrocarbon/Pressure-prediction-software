@@ -332,6 +332,8 @@ class BasinModelingPanel(QWidget):
         self._add_action(self.file_menu, "重命名当前盆模井…", self._rename_active_well_interactive)
         self.file_menu.addSeparator()
         self._add_action(self.file_menu, "导入 Excel (地层/Ro/BHT)…", self.choose_excel_file)
+        self._add_action(self.file_menu, "从项目井同步地层分层…", self.choose_sync_formations_from_project_well)
+        self._add_action(self.file_menu, "从项目井库导入实测 BHT / Ro…", self.import_calibration_from_well_library)
         self._add_action(self.file_menu, "导出空白 Excel 输入模板…", self.choose_export_template)
         self._add_action(self.file_menu, "载入基准测试井样例", self.load_benchmark_preset)
         self.file_menu.addSeparator()
@@ -371,6 +373,8 @@ class BasinModelingPanel(QWidget):
         m_report = self.menubar.addMenu("报告/导出(&R)")
         self._add_action(m_report, "查看 0 Ma 厚度与 Ro/BHT 校验报告", self.open_summary_report)
         self._add_action(m_report, "导出综合 Excel 成果簿 (.xlsx)…", self.choose_export_excel)
+        self._add_action(m_report, "将地层分层写回项目井（测井成图）…", self.push_formations_to_project_well)
+        self._add_action(m_report, "将模拟曲线写回项目井库对比…", self.register_last_run_to_well_library)
         self._add_action(m_report, "导出当前配置快照 (YAML/JSON)…", self.choose_export_config)
         m_report.addSeparator()
         self._add_action(m_report, "打开成果目录", self.open_last_output)
@@ -521,7 +525,13 @@ class BasinModelingPanel(QWidget):
         if name not in self.wells:
             if not create_if_missing:
                 return
-            self.wells[name] = blank_well_payload(name, self.global_defaults)
+            seeded = blank_well_payload(name, self.global_defaults)
+            # If the project well already has imported/manual formation tops, seed stratigraphy automatically!
+            lib = getattr(self.owner, "library", None)
+            lib_well = lib.get_well(name) if lib is not None and hasattr(lib, "get_well") else None
+            if lib_well is not None and lib_well.get("formations"):
+                seeded = self._merge_formations_into_payload(seeded, lib_well["formations"])
+            self.wells[name] = seeded
             self.active_well_name = name
             self._current_payload = deepcopy(self.wells[name])
             self._last_run_signature = ""
@@ -1137,6 +1147,269 @@ class BasinModelingPanel(QWidget):
     def open_last_output(self) -> None:
         if self.last_run_dir is not None and self.last_run_dir.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.last_run_dir)))
+
+    def register_last_run_to_well_library(self) -> None:
+        if self.last_run_dir is None or not self.last_run_dir.exists():
+            QMessageBox.information(self, "尚未运行模拟", "请先运行 1D 盆地模拟后再将模拟曲线写回项目井库。")
+            return
+        from .service import export_present_depth_curves_csv
+        try:
+            summary, result, *_ = load_simulation_bundle(self.last_run_dir)
+            well = summary.get("well_name") or self.active_well_name or self._current_payload.get("well_name", "BasinWell")
+            csv_path, curve_refs = export_present_depth_curves_csv(
+                result, well, self.last_run_dir / f"basin_curves_{well}.csv"
+            )
+            registrar = getattr(self.owner, "register_basin_curves_to_library", None)
+            if callable(registrar):
+                registrar(well, curve_refs, open_viewer=True)
+                self.status.setText(f"已将 {well} 的 1D 模拟曲线（{len(curve_refs)} 条）写回项目井库并打开叠加对比。")
+            else:
+                self.status.setText(f"已导出 1D 模拟深度曲线：{csv_path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "写回项目井库失败", str(exc))
+
+    @staticmethod
+    def _lithology_mix_from_hint(hint: str) -> dict[str, float]:
+        from .lithology import LITHOLOGY_ORDER
+        text = (hint or "").strip()
+        if not text:
+            return {"Sandstone": 40.0, "Shale": 60.0}
+        cn_map = {
+            "砂岩": "Sandstone", "砂": "Sandstone", "sand": "Sandstone",
+            "粉砂岩": "Siltstone", "粉砂": "Siltstone", "silt": "Siltstone",
+            "泥岩": "Shale", "页岩": "Shale", "泥": "Shale", "shale": "Shale", "mud": "Shale",
+            "灰岩": "Limestone", "石灰岩": "Limestone", "lime": "Limestone",
+            "白云岩": "Dolomite", "dolo": "Dolomite",
+            "蒸发岩": "Evaporite", "膏盐": "Evaporite", "盐岩": "Evaporite", "evap": "Evaporite", "salt": "Evaporite",
+            "火成岩": "Igneous", "玄武岩": "Igneous", "花岗岩": "Igneous", "igneous": "Igneous",
+        }
+        low = text.lower()
+        for lith in LITHOLOGY_ORDER:
+            if lith.lower() == low:
+                return {lith: 100.0}
+        for key, lith in cn_map.items():
+            if key in low or key in text:
+                return {lith: 100.0}
+        return {"Sandstone": 40.0, "Shale": 60.0}
+
+    def _merge_formations_into_payload(self, payload: dict[str, Any], formations: list[dict[str, Any]]) -> dict[str, Any]:
+        from ..well_editors import normalize_formations
+        fms = normalize_formations(formations)
+        if not fms:
+            return payload
+        out = deepcopy(payload)
+        existing_by_name = {
+            str(ev.get("name", "")): ev
+            for ev in out.get("events", [])
+            if str(ev.get("event_type", "F")).upper() == "F"
+        }
+        erosion_events = [
+            ev for ev in out.get("events", [])
+            if str(ev.get("event_type", "")).upper() == "E"
+        ]
+
+        n = len(fms)
+        new_events: list[dict[str, Any]] = []
+        # Compute monotonic default ages if missing
+        max_known_age = max((float(fm["age_ma"]) for fm in fms if fm.get("age_ma") is not None and float(fm["age_ma"]) > 0), default=0.0)
+        default_step = max(max_known_age / max(n, 1), 5.0) if max_known_age > 0 else 8.0
+        prev_age = 0.0
+        for idx, fm in enumerate(fms):
+            fname = str(fm["name"])
+            prev = existing_by_name.get(fname)
+            thick = max(float(fm["base_m"]) - float(fm["top_m"]), 1.0)
+            age_val = fm.get("age_ma")
+            if age_val is not None and float(age_val) > prev_age:
+                begin_age = float(age_val)
+            elif prev is not None and prev.get("begin_age_ma") is not None and float(prev["begin_age_ma"]) > prev_age:
+                begin_age = float(prev["begin_age_ma"])
+            else:
+                begin_age = round(prev_age + default_step, 2)
+            prev_age = begin_age
+
+            if prev is not None:
+                ev = deepcopy(prev)
+                ev["top_depth_m"] = round(float(fm["top_m"]), 3)
+                ev["present_thick_m"] = round(thick, 3)
+                ev["begin_age_ma"] = begin_age
+                if fm.get("lithology"):
+                    ev["lithology_mix"] = self._lithology_mix_from_hint(fm["lithology"])
+            else:
+                ev = {
+                    "name": fname,
+                    "event_type": "F",
+                    "begin_age_ma": begin_age,
+                    "top_depth_m": round(float(fm["top_m"]), 3),
+                    "present_thick_m": round(thick, 3),
+                    "eroded_thick_m": None,
+                    "lithology_mix": self._lithology_mix_from_hint(fm.get("lithology", "")),
+                }
+            new_events.append(ev)
+
+        # Re-insert any existing erosion events in chronological order
+        for eev in erosion_events:
+            new_events.append(deepcopy(eev))
+        new_events.sort(key=lambda e: float(e.get("begin_age_ma") or 0.0))
+        out["events"] = new_events
+        return normalize_payload(out, self.global_defaults)
+
+    def sync_formations_from_project_well(self, well_name: str, formations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Sync well formation tops from Project WellLibrary into this well's 1D Basin Modeling stratigraphy."""
+        name = str(well_name or "").strip()
+        if not name:
+            raise ValueError("井名不能为空")
+        if formations is None:
+            lib = getattr(self.owner, "library", None)
+            wobj = lib.get_well(name) if lib is not None and hasattr(lib, "get_well") else None
+            formations = list(wobj.get("formations") or []) if wobj is not None else []
+        if not formations:
+            raise ValueError(f"井 {name} 尚未录入或导入地层分层。")
+        base_payload = deepcopy(self.wells.get(name) or blank_well_payload(name, self.global_defaults))
+        base_payload["well_name"] = name
+        merged = self._merge_formations_into_payload(base_payload, formations)
+        self.wells[name] = deepcopy(merged)
+        if self.active_well_name == name or not self.active_well_name:
+            self.active_well_name = name
+            self._current_payload = deepcopy(merged)
+            self._last_run_signature = ""
+            self._refresh_header_and_badges()
+        self.status.setText(f"已从项目井 {name} 同步 {len(formations)} 层地层至 1D 盆地模拟。")
+        self.stateChanged.emit()
+        return merged
+
+    def extract_formations_for_project_well(self, well_name: str) -> list[dict[str, Any]]:
+        """Extract 0 Ma formation top/base depths from a well's 1D Basin Modeling stratigraphy."""
+        from ..well_editors import normalize_formations
+        name = str(well_name or "").strip()
+        payload = self.wells.get(name)
+        if payload is None and self._current_payload.get("well_name") == name:
+            payload = self._current_payload
+        if payload is None:
+            return []
+        rows: list[dict[str, Any]] = []
+        cursor = 0.0
+        for ev in payload.get("events", []):
+            if str(ev.get("event_type", "F")).upper() != "F":
+                continue
+            thick = float(ev.get("present_thick_m") or 0.0)
+            if thick <= 0.0:
+                continue
+            top = float(ev["top_depth_m"]) if ev.get("top_depth_m") is not None else cursor
+            base = top + thick
+            cursor = base
+            mix = ev.get("lithology_mix") or {}
+            dom_lith = max(mix.items(), key=lambda kv: float(kv[1]))[0] if mix else ""
+            rows.append(
+                {
+                    "name": str(ev.get("name", "")),
+                    "top_m": top,
+                    "base_m": base,
+                    "thickness_m": thick,
+                    "age_ma": ev.get("begin_age_ma"),
+                    "lithology": dom_lith,
+                }
+            )
+        return normalize_formations(rows)
+
+    def choose_sync_formations_from_project_well(self) -> None:
+        lib = getattr(self.owner, "library", None)
+        wells = [w for w in (getattr(lib, "wells", []) or []) if w.get("formations")]
+        if not wells:
+            QMessageBox.information(self, "暂无井地层分层", "项目井库中还没有已录入或导入地层分层的井。请先在左侧“井”节点导入或编辑地层分层。")
+            return
+        names = [w["name"] for w in wells]
+        cur = self.active_well_name or self._current_payload.get("well_name", "")
+        default_idx = names.index(cur) if cur in names else 0
+        chosen, ok = QInputDialog.getItem(self, "从项目井同步地层分层", "选择包含地层分层的项目井：", names, default_idx, False)
+        if not ok or not chosen:
+            return
+        try:
+            self.open_well(chosen)
+            self.sync_formations_from_project_well(chosen)
+            QMessageBox.information(self, "同步成功", f"已将项目井 {chosen} 的地层分层同步到 1D 盆地模拟地层表。")
+        except Exception as exc:
+            QMessageBox.warning(self, "同步地层失败", str(exc))
+
+    def push_formations_to_project_well(self) -> None:
+        from ..well_library import merge_wells
+        wname = self.active_well_name or self._current_payload.get("well_name", "")
+        if not wname:
+            return
+        self.save_current_well_to_project(emit_signal=False)
+        fms = self.extract_formations_for_project_well(wname)
+        if not fms:
+            QMessageBox.information(self, "地层表为空", "当前 1D 盆地模拟地层表没有现今保留厚度 > 0 的地层。")
+            return
+        lib = getattr(self.owner, "library", None)
+        if lib is None:
+            return
+        lib.wells = merge_wells(lib.wells, [dict(name=wname, curves=[], formations=fms)])
+        lib.active = True
+        lib.refresh()
+        if hasattr(self.owner, "shell"):
+            self.owner.shell.persist_workspace()
+            self.owner.shell.signature = None
+            self.owner.shell.refresh_tree()
+            if any(d.get("well") == wname for d in self.owner.shell.curve_viewer.datasets):
+                self.owner.shell.curve_viewer.draw_tracks()
+        self.status.setText(f"已将 {wname} 的 {len(fms)} 层 0 Ma 地层写回项目井，可在测井曲线窗口叠加显示。")
+        QMessageBox.information(self, "已写回项目井", f"已将 {wname} 的 {len(fms)} 层地层分层写回项目井，打开测井曲线即可叠加展示。")
+
+    def import_calibration_from_well_library(self) -> None:
+        library = getattr(self.owner, "library", None)
+        wells = list(getattr(library, "wells", []) or [])
+        if not wells:
+            QMessageBox.information(self, "项目井库为空", "当前项目井库中暂无已导入的井数据。请先导入井曲线后再从井库引入。")
+            return
+        well_names = [w["name"] for w in wells]
+        cur = self.active_well_name or self._current_payload.get("well_name", "")
+        default_idx = well_names.index(cur) if cur in well_names else 0
+        well_name, ok = QInputDialog.getItem(self, "从项目井库导入标定数据", "选择项目井：", well_names, default_idx, False)
+        if not ok or not well_name:
+            return
+        well_obj = next((w for w in wells if w["name"] == well_name), None)
+        if well_obj is None or not well_obj.get("curves"):
+            QMessageBox.information(self, "该井无曲线", f"井 {well_name} 暂无可用曲线。")
+            return
+        curve_labels = [f"{c['name']} ({c.get('unit') or '无单位'})" for c in well_obj["curves"]]
+        curve_label, ok = QInputDialog.getItem(self, "选择导入曲线", f"选择井 {well_name} 中包含实测温度 (BHT) 或 Ro 的曲线：", curve_labels, 0, False)
+        if not ok or not curve_label:
+            return
+        curve_ref = well_obj["curves"][curve_labels.index(curve_label)]
+        target_kind, ok = QInputDialog.getItem(self, "选择目标标定表", "将该曲线数据导入到当前盆模井的：", ["实测地温 BHT (°C)", "实测镜质体反射率 Ro (%)"], 0, False)
+        if not ok:
+            return
+        try:
+            import numpy as np
+            import pandas as pd
+            from ..config import unit_factor
+            from ..data import read_table
+
+            path = self.owner.project.resolve(curve_ref["path"])
+            dtype = {curve_ref["well_column"]: "string"} if curve_ref.get("well_column") else None
+            raw = read_table(path, dtype=dtype, import_options=curve_ref.get("import_options"))
+            if curve_ref.get("well_column"):
+                mask = raw[curve_ref["well_column"]].astype("string").str.strip().eq(curve_ref.get("well_value", well_name)).fillna(False)
+                raw = raw.loc[mask]
+            z = pd.to_numeric(raw[curve_ref["depth_column"]], errors="coerce").to_numpy(dtype=float) * unit_factor("Depth", curve_ref["depth_unit"])
+            v = pd.to_numeric(raw[curve_ref["column"]], errors="coerce").to_numpy(dtype=float)
+            valid = np.isfinite(z) & np.isfinite(v) & (z >= 0)
+            z, v = z[valid], v[valid]
+            if len(z) == 0:
+                raise ValueError("所选曲线没有有效的深度-数值点。")
+            if len(z) > 40:
+                idx = np.linspace(0, len(z) - 1, 40, dtype=int)
+                z, v = z[idx], v[idx]
+            if "BHT" in target_kind:
+                self._current_payload["observed_bht"] = [{"tvd_m": round(float(zi), 2), "temp_c": round(float(vi), 2)} for zi, vi in zip(z, v)]
+                self.save_current_well_to_project()
+                self.status.setText(f"已从项目井 {well_name} 导入 {len(z)} 条实测 BHT 点。")
+            else:
+                self._current_payload["observed_ro"] = [{"tvd_m": round(float(zi), 2), "ro": round(float(vi), 4)} for zi, vi in zip(z, v)]
+                self.save_current_well_to_project()
+                self.status.setText(f"已从项目井 {well_name} 导入 {len(z)} 条实测 Ro 点。")
+        except Exception as exc:
+            QMessageBox.warning(self, "从项目井库导入失败", str(exc))
 
     def stop(self) -> None:
         self._pending_graph_request = None

@@ -98,7 +98,7 @@ def _style_axis(ax) -> None:
     ax.set_facecolor("#FFFFFF")
 
 
-def _save_figure(fig: Figure, out_path: Path, dpi: int = 180) -> None:
+def _save_figure(fig: Figure, out_path: Path, dpi: int = 300) -> None:
     from types import SimpleNamespace
 
     apply_figure_style(
@@ -208,7 +208,7 @@ def build_burial_and_maturity_figure(result: BasinSimulationResult, dpi: int = 1
     return fig
 
 
-def plot_burial_and_maturity(result: BasinSimulationResult, out_path: Path, dpi: int = 180) -> None:
+def plot_burial_and_maturity(result: BasinSimulationResult, out_path: Path, dpi: int = 300) -> None:
     fig = build_burial_and_maturity_figure(result, dpi=dpi)
     _save_figure(fig, out_path, dpi=dpi)
 
@@ -299,7 +299,7 @@ def plot_present_calibration(
     obs_ro_val: np.ndarray,
     out_path: Path,
     result_no_sekiguchi: BasinSimulationResult | None = None,
-    dpi: int = 180,
+    dpi: int = 300,
 ) -> None:
     fig = build_present_calibration_figure(
         result=result,
@@ -390,7 +390,7 @@ def plot_source_rock_kinetics(
     source_fm: str,
     out_path: Path,
     kinetic_label: str = "Burnham '89 Type II",
-    dpi: int = 180,
+    dpi: int = 300,
 ) -> None:
     fig = build_source_rock_kinetics_figure(result, source_fm, kinetic_label=kinetic_label, dpi=dpi)
     _save_figure(fig, out_path, dpi=dpi)
@@ -469,7 +469,7 @@ def plot_overpressure_history(
     result: BasinSimulationResult,
     target_fms: Sequence[str],
     out_path: Path,
-    dpi: int = 180,
+    dpi: int = 300,
 ) -> None:
     fig = build_overpressure_history_figure(result, target_fms, dpi=dpi)
     _save_figure(fig, out_path, dpi=dpi)
@@ -1473,89 +1473,15 @@ def build_x_vs_depth_figure(
 
 
 def apply_figure_style(fig: Figure, style: Any) -> None:
-    """Apply shared FigureStyle in-place (preserving zoom, axis limits, and curve edits) to any basin Figure."""
+    """Apply shared FigureStyle in-place via the global unified typography engine."""
     if style is None:
         return
+    from ..charts import apply_typography
+
     font_fam = str(getattr(style, "font_family", "Microsoft YaHei") or "Microsoft YaHei")
-    font_chain = [font_fam, "Microsoft YaHei", "SimHei", "DejaVu Sans"]
-    matplotlib.rcParams["font.sans-serif"] = font_chain
+    matplotlib.rcParams["font.sans-serif"] = [font_fam, "Microsoft YaHei", "SimHei", "DejaVu Sans"]
     matplotlib.rcParams["axes.unicode_minus"] = False
-
-    axis_sz = float(getattr(style, "axis_label_size", None) or getattr(style, "font_size", 13.5))
-    tick_sz = float(getattr(style, "tick_size", None) or max(axis_sz - 2.0, 7.0))
-    ann_sz = float(getattr(style, "annotation_size", None) or max(tick_sz, 11.5))
-    cbar_label_sz = float(getattr(style, "colorbar_label_size", None) or max(axis_sz - 1.0, 8.0))
-    cbar_tick_sz = float(getattr(style, "colorbar_tick_size", None) or max(tick_sz, 7.0))
-    leg_sz = float(getattr(style, "legend_size", None) or max(axis_sz - 3.0, 7.0))
-    title_sz = float(getattr(style, "title_size", None) or axis_sz + 1.5)
-    show_title = bool(getattr(style, "show_title", True))
-    custom_title = str(getattr(style, "title", "") or "").strip()
-    show_grid = bool(getattr(style, "grid", True))
-
-    primary_axes = [a for a in fig.axes if a.get_label() != "<colorbar>"]
-    base_axes = [a for a in primary_axes if getattr(a, "_basin_primary_axis", a.patch.get_visible())] or primary_axes
-    is_single_panel = len(base_axes) == 1
-    for ax in fig.axes:
-        is_cbar = ax.get_label() == "<colorbar>"
-        ax.xaxis.label.set_fontfamily(font_chain)
-        ax.xaxis.label.set_fontsize(cbar_label_sz if is_cbar else axis_sz)
-        ax.yaxis.label.set_fontfamily(font_chain)
-        ax.yaxis.label.set_fontsize(cbar_label_sz if is_cbar else axis_sz)
-        ax.tick_params(axis="both", which="both", labelsize=cbar_tick_sz if is_cbar else tick_sz)
-        for lbl in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
-            lbl.set_fontfamily(font_chain)
-        for axis in (ax.xaxis, ax.yaxis):
-            ot = axis.get_offset_text()
-            if ot is not None:
-                ot.set_fontfamily(font_chain)
-                ot.set_fontsize(tick_sz)
-        for txt in ax.texts:
-            txt.set_fontfamily(font_chain)
-            role = getattr(txt, "_basin_text_role", "")
-            if role == "formation":
-                txt.set_fontsize(ann_sz if is_single_panel else max(ann_sz - 1.5, 8.0))
-            elif role == "contour":
-                txt.set_fontsize(max(ann_sz - 1.0, 7.5) if is_single_panel else max(ann_sz - 2.0, 7.0))
-        leg = ax.get_legend()
-        if leg is not None:
-            for t in leg.get_texts():
-                t.set_fontfamily(font_chain)
-                t.set_fontsize(leg_sz)
-            if leg.get_title() is not None:
-                leg.get_title().set_fontfamily(font_chain)
-                leg.get_title().set_fontsize(leg_sz)
-        if not is_cbar:
-            if not hasattr(ax, "_basin_default_title"):
-                ax._basin_default_title = ax.get_title()
-            base_t = getattr(ax, "_basin_default_title", "")
-            if base_t or (custom_title and is_single_panel and ax is base_axes[0] and getattr(fig, "_suptitle", None) is None):
-                if not show_title and is_single_panel:
-                    ax.set_title("")
-                elif custom_title and is_single_panel and ax is base_axes[0] and getattr(fig, "_suptitle", None) is None:
-                    ax.set_title(custom_title, fontsize=title_sz, fontfamily=font_chain, fontweight="bold", color="#1E3A5F")
-                elif base_t:
-                    ax.set_title(
-                        base_t,
-                        fontsize=title_sz if is_single_panel else max(title_sz - 1.5, 9.0),
-                        fontfamily=font_chain,
-                        fontweight="bold",
-                        color="#1E3A5F",
-                    )
-            if ax in base_axes:
-                ax.grid(show_grid, ls=":", alpha=0.48, color="#94A3B8")
-
-    sup = getattr(fig, "_suptitle", None)
-    if sup is not None:
-        if not hasattr(fig, "_basin_default_suptitle"):
-            fig._basin_default_suptitle = sup.get_text()
-        if not show_title:
-            sup.set_text("")
-        else:
-            sup.set_text(custom_title or getattr(fig, "_basin_default_suptitle", sup.get_text()))
-            sup.set_fontfamily(font_chain)
-            sup.set_fontsize(title_sz)
-    elif custom_title and show_title and not is_single_panel:
-        fig.suptitle(custom_title, fontsize=title_sz, fontfamily=font_chain, fontweight="bold", color="#1E3A5F")
+    apply_typography(fig, style, update_grid=True, preserve_colors=True)
 
 
 def build_custom_graph_export_tables(

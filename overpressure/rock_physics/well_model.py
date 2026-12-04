@@ -49,6 +49,127 @@ def default_scheme():
             weights=dict(vp=1.,vs=1.,rho=1.)))
 
 
+RESERVOIR_TEMPLATES = {
+    '常规砂泥岩 (Sand-Shale)': dict(
+        description='适用于陆相碎屑岩常规砂泥岩储层：石英+黏土基质，双孔隙 DEM（硬孔为主、少量微裂缝）。',
+        mineral_basis='volume',
+        mixing='hill',
+        kerogen=False,
+        dry_model='dual_dem',
+        dem_order='hard_then_soft',
+        minerals=[
+            dict(name='石英', K=37.0, G=44.0, density=2.65, curve='', constant=0.70, unit='fraction'),
+            dict(name='黏土', K=21.0, G=7.0, density=2.60, curve='', constant=0.30, unit='fraction'),
+        ],
+        parameters=dict(soft_fraction=0.12, alpha_hard=0.18, alpha_soft=0.015, critical_porosity=0.40),
+        salinity_ppm=50000.0,
+        oil_density=0.84,
+        gas_gravity=0.75,
+        gor=0.0,
+        sw_constant=1.0,
+    ),
+    '致密砂岩 (Tight Sandstone)': dict(
+        description='适用于低孔低渗致密砂岩：高石英/长石含量，软孔微裂缝占比更高、纵横比更扁平。',
+        mineral_basis='volume',
+        mixing='hill',
+        kerogen=False,
+        dry_model='dual_dem',
+        dem_order='hard_then_soft',
+        minerals=[
+            dict(name='石英', K=37.0, G=44.0, density=2.65, curve='', constant=0.68, unit='fraction'),
+            dict(name='长石', K=37.5, G=15.0, density=2.62, curve='', constant=0.17, unit='fraction'),
+            dict(name='黏土', K=21.0, G=7.0, density=2.60, curve='', constant=0.15, unit='fraction'),
+        ],
+        parameters=dict(soft_fraction=0.22, alpha_hard=0.15, alpha_soft=0.008, critical_porosity=0.36),
+        salinity_ppm=60000.0,
+        oil_density=0.82,
+        gas_gravity=0.72,
+        gor=50.0,
+        sw_constant=0.65,
+    ),
+    '富有机质页岩 (Organic-Rich Shale)': dict(
+        description='适用于页岩油/气泥页岩段：伊利石+石英+方解石+黄铁矿，启用 TOC 转干酪根，偏低纵横比。',
+        mineral_basis='weight',
+        mixing='hill',
+        kerogen=True,
+        dry_model='dual_dem',
+        dem_order='hard_then_soft',
+        minerals=[
+            dict(name='伊利石', K=21.0, G=7.0, density=2.60, curve='', constant=0.48, unit='fraction'),
+            dict(name='石英', K=37.0, G=44.0, density=2.65, curve='', constant=0.30, unit='fraction'),
+            dict(name='方解石', K=76.8, G=32.0, density=2.71, curve='', constant=0.18, unit='fraction'),
+            dict(name='黄铁矿', K=147.4, G=132.5, density=4.93, curve='', constant=0.04, unit='fraction'),
+        ],
+        parameters=dict(soft_fraction=0.25, alpha_hard=0.12, alpha_soft=0.010, critical_porosity=0.45),
+        salinity_ppm=80000.0,
+        oil_density=0.82,
+        gas_gravity=0.80,
+        gor=80.0,
+        sw_constant=0.55,
+    ),
+    '碳酸盐岩 / 白云岩 (Carbonate)': dict(
+        description='适用于灰岩/白云岩储层：方解石+白云石高刚度骨架，硬孔（溶蚀孔/铸模孔）纵横比较高。',
+        mineral_basis='volume',
+        mixing='hill',
+        kerogen=False,
+        dry_model='dual_dem',
+        dem_order='hard_then_soft',
+        minerals=[
+            dict(name='方解石', K=76.8, G=32.0, density=2.71, curve='', constant=0.65, unit='fraction'),
+            dict(name='白云石', K=94.9, G=45.0, density=2.87, curve='', constant=0.30, unit='fraction'),
+            dict(name='黏土', K=21.0, G=7.0, density=2.60, curve='', constant=0.05, unit='fraction'),
+        ],
+        parameters=dict(soft_fraction=0.10, alpha_hard=0.30, alpha_soft=0.012, critical_porosity=0.42),
+        salinity_ppm=100000.0,
+        oil_density=0.83,
+        gas_gravity=0.78,
+        gor=40.0,
+        sw_constant=0.80,
+    ),
+    '含气储层 (Gas-Bearing Reservoir)': dict(
+        description='适用于高气油比含气砂岩储层：低含水饱和度、高 GOR 活油/轻烃流体体系，突出 Vp/Vs 低异常。',
+        mineral_basis='volume',
+        mixing='hill',
+        kerogen=False,
+        dry_model='dual_dem',
+        dem_order='hard_then_soft',
+        minerals=[
+            dict(name='石英', K=37.0, G=44.0, density=2.65, curve='', constant=0.80, unit='fraction'),
+            dict(name='黏土', K=21.0, G=7.0, density=2.60, curve='', constant=0.20, unit='fraction'),
+        ],
+        parameters=dict(soft_fraction=0.15, alpha_hard=0.18, alpha_soft=0.012, critical_porosity=0.40),
+        salinity_ppm=40000.0,
+        oil_density=0.72,
+        gas_gravity=0.65,
+        gor=450.0,
+        sw_constant=0.30,
+    ),
+}
+
+
+def apply_reservoir_template(current_scheme: dict, template_name: str) -> dict:
+    """Apply a geological reservoir preset while preserving current well, interval, and curve bindings."""
+    if template_name not in RESERVOIR_TEMPLATES:
+        raise ValueError(f'未知地质模板：{template_name}')
+    tpl = RESERVOIR_TEMPLATES[template_name]
+    out = deepcopy(current_scheme)
+    out['mineral_basis'] = tpl['mineral_basis']
+    out['mixing'] = tpl['mixing']
+    out['kerogen'] = bool(tpl['kerogen'])
+    out['dry_model'] = tpl['dry_model']
+    out['dem_order'] = tpl['dem_order']
+    out['minerals'] = deepcopy(tpl['minerals'])
+    out['parameters'] = deepcopy(tpl['parameters'])
+    out['salinity_ppm'] = float(tpl['salinity_ppm'])
+    out['oil_density'] = float(tpl['oil_density'])
+    out['gas_gravity'] = float(tpl['gas_gravity'])
+    out['gor'] = float(tpl['gor'])
+    sw_bind = out.setdefault('bindings', {}).setdefault('sw', dict(curve='', constant=1.0, unit='fraction'))
+    if not sw_bind.get('curve'):
+        sw_bind['constant'] = float(tpl['sw_constant']) if sw_bind.get('unit', 'fraction') == 'fraction' else float(tpl['sw_constant']) * 100.0
+    return out
+
+
 def finite(value, name, low=None, high=None):
     if isinstance(value, bool):raise ValueError(name+' 必须为数值')
     try:value=float(value)
@@ -134,10 +255,10 @@ def prepare_data(scheme, well):
     refs={c['name']:c for c in well['curves']};tables={};sources={}
     def read(name):
         if name not in refs:raise ValueError('井中不存在曲线：'+name)
-        ref=refs[name];path=Path(ref['path']).resolve();key=str(path)
+        ref=refs[name];path=Path(ref['path']).resolve();key=(str(path),json.dumps(ref.get('import_options') or {},sort_keys=True,ensure_ascii=False))
         if key not in tables:
-            tables[key]=read_table(path,dtype={ref['well_column']:'string'} if ref.get('well_column') else None)
-            sources[key]=dict(path=key,sha256=sha256_file(path))
+            tables[key]=read_table(path,dtype={ref['well_column']:'string'} if ref.get('well_column') else None,import_options=ref.get('import_options'))
+            sources[str(path)]=dict(path=str(path),sha256=sha256_file(path))
         raw=tables[key]
         if ref.get('well_column'):
             raw=raw.loc[raw[ref['well_column']].astype('string').str.strip().eq(ref.get('well_value',well['name'])).fillna(False)]

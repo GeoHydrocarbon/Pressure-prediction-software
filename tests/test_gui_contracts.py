@@ -310,9 +310,9 @@ class GuiContractTests(unittest.TestCase):
         panel.apply_style(FigureStyle(title="Custom evaluation", width_cm=16, height_cm=12))
         self.assertEqual(panel.canvas.figure.axes[0].get_title(), "Custom evaluation")
         self.assertEqual(FigureStyle.load(panel.settings_path).width_cm, 16)
-        from PySide6.QtWidgets import QFontComboBox
+        from overpressure.plot_settings import TypographyControls
         dialog = panel.create_style_dialog()
-        self.assertEqual(dialog.findChild(QFontComboBox).currentText(), "Arial")
+        self.assertEqual(dialog.findChild(TypographyControls).font.currentText(), "Arial")
         dialog.close()
 
     def test_final_refit_epoch_has_no_fabricated_validation_curve(self):

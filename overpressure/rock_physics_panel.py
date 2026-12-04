@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QProcess,QProcessEnvironment,Qt,Signal
-from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QComboBox,
+from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QComboBox,QLineEdit,
     QTableWidget,QTableWidgetItem,QPlainTextEdit,QPushButton,QHeaderView,QAbstractItemView,QTabWidget,QScrollArea,QSizePolicy)
 
 from .runtime import worker_command,application_root
@@ -29,12 +29,19 @@ class RockPhysicsPanel(QWidget):
         from .well_rock_physics_panel import WellRockPhysicsPanel
         self.workflow=WellRockPhysicsPanel(owner);self.workflow.requested.connect(self.run_workflow_request)
         self.workflow_tabs.addTab(self.workflow,'测井岩石物理建模')
+        from .reservoir_avo_view import ReservoirAvoWorkbench
+        self.reservoir_avo=ReservoirAvoWorkbench(owner=owner,standalone=True,live_provider=lambda:getattr(getattr(getattr(self.workflow,'live',None),'result',None),'result',None))
+        self.workflow_tabs.addTab(self.reservoir_avo,'储层与 AVO 分析')
         toolbox=QWidget();layout=QVBoxLayout(toolbox);layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         toolbox_scroll=QScrollArea();toolbox_scroll.setWidgetResizable(True);toolbox_scroll.setWidget(toolbox)
+        self.toolbox_tab=toolbox_scroll
         self.workflow_tabs.addTab(toolbox_scroll,'模型工具箱')
         hint=QLabel('选择模型，核对参数与单位后计算。结果作为独立图件在中央绘图窗口打开；不需要训练压力模型。')
         hint.setWordWrap(True);layout.addWidget(hint)
         card=Card('岩石物理模型与参数');form=QFormLayout(card)
+        self.model_search=QLineEdit();self.model_search.setPlaceholderText('搜索模型关键词（如 Gassmann / DEM / 流体 / 横波 / Xu）…');self.model_search.setClearButtonEnabled(True)
+        self.model_search.textChanged.connect(self.filter_toolbox_models)
+        form.addRow('快速检索',self.model_search)
         self.category=QComboBox();self.model=QComboBox();form.addRow('模型分类',self.category);form.addRow('计算模型',self.model)
         self.source=QLabel('计算内核：RockPhyPy；各模型的单位和适用条件见下方说明。');self.source.setWordWrap(True);form.addRow(self.source)
         layout.addWidget(card)
@@ -56,8 +63,13 @@ class RockPhysicsPanel(QWidget):
         root.addWidget(self.cancel_button);root.addWidget(self.status)
         self.status.setMaximumHeight(60);self.status.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Maximum)
         def footer(index):
-            self.cancel_button.setVisible(index==1 or self.process is not None)
-            self.status.setVisible(index==1 or self.process is not None)
+            current=self.workflow_tabs.widget(index)
+            is_toolbox=current is self.toolbox_tab
+            self.cancel_button.setVisible(is_toolbox or self.process is not None)
+            self.status.setVisible(is_toolbox or self.process is not None)
+            if current is self.reservoir_avo and hasattr(self,'reservoir_avo'):
+                self.reservoir_avo.refresh_available_sources()
+                self.reservoir_avo.sync_if_live_updated()
         self.workflow_tabs.currentChanged.connect(footer);footer(0)
         self.category.currentIndexChanged.connect(self.category_changed);self.model.currentIndexChanged.connect(self.model_changed)
         self.example_button.clicked.connect(self.restore_defaults);self.run_button.clicked.connect(self.run_model);self.cancel_button.clicked.connect(self.stop)
@@ -79,9 +91,20 @@ class RockPhysicsPanel(QWidget):
 
     def category_changed(self,*_):
         self.save_draft();self.model.blockSignals(True);self.model.clear()
+        needle=self.model_search.text().strip().lower() if hasattr(self,'model_search') else ''
         for spec in self.models:
-            if spec['category']==self.category.currentText():self.model.addItem(spec['title'],spec['id'])
+            if needle:
+                hay=' '.join([spec.get('title',''),spec.get('id',''),spec.get('category',''),spec.get('description','')]).lower()
+                if needle not in hay:continue
+                self.model.addItem(f"[{spec['category']}] {spec['title']}",spec['id'])
+            elif spec['category']==self.category.currentText():
+                self.model.addItem(spec['title'],spec['id'])
         self.model.blockSignals(False);self.model_changed()
+
+    def filter_toolbox_models(self,*_):
+        has_query=bool(self.model_search.text().strip())
+        self.category.setEnabled(not has_query)
+        self.category_changed()
 
     def model_changed(self,*_):
         self.save_draft();spec=self.specification();self.current_id=spec['id'] if spec else None
@@ -117,7 +140,7 @@ class RockPhysicsPanel(QWidget):
             if index>=0:self.model.setCurrentIndex(index)
 
     def select_model(self,model_id):
-        self.workflow_tabs.setCurrentIndex(1)
+        self.workflow_tabs.setCurrentWidget(self.toolbox_tab)
         self.show_category(model_id)
 
     def start_calculation(self):
@@ -160,7 +183,7 @@ class RockPhysicsPanel(QWidget):
     def set_busy(self,busy):
         for control in (self.category,self.model,self.parameters,self.example_button,self.run_button):control.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
-        self.cancel_button.setVisible(busy or self.workflow_tabs.currentIndex()==1)
+        self.cancel_button.setVisible(busy or self.workflow_tabs.currentWidget() is self.toolbox_tab)
         if busy:self.status.show()
         self.workflow.setEnabled(not busy)
         self.workflow.live.manual_busy=busy

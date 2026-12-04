@@ -6,9 +6,9 @@ from PySide6.QtCore import Qt,Signal,QPointF
 from PySide6.QtGui import QPainter,QPolygonF,QColor
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QComboBox,
     QLineEdit,QPushButton,QTabWidget,QTableWidget,QTableWidgetItem,QHeaderView,QCheckBox,
-    QPlainTextEdit,QFileDialog,QMessageBox,QScrollArea)
+    QPlainTextEdit,QFileDialog,QMessageBox,QScrollArea,QSlider,QInputDialog,QSizePolicy)
 
-from .rock_physics.well_model import FIELDS,PARAMETERS,default_scheme,validate_scheme
+from .rock_physics.well_model import FIELDS,PARAMETERS,RESERVOIR_TEMPLATES,apply_reservoir_template,default_scheme,validate_scheme
 from .rock_physics.minerals import MINERAL_PRESETS
 
 
@@ -51,6 +51,9 @@ class WellRockPhysicsPanel(QWidget):
             button=QPushButton(title);button.clicked.connect(slot);row.addWidget(button)
         layout.addLayout(row)
         form=QFormLayout();self.well=QComboBox();self.name=QLineEdit();form.addRow('建模井',self.well);form.addRow('方案名称',self.name)
+        self.formation_interval=QComboBox();self.formation_interval.setToolTip('根据项目井已录入/导入的地层分层快速选定建模井段')
+        self.formation_interval.addItem('全井段',None)
+        self.formation_interval.currentIndexChanged.connect(self.apply_formation_interval)
         interval=QHBoxLayout();self.zmin=QLineEdit('0');self.zmax=QLineEdit('10000')
         interval.addWidget(self.zmin);interval.addWidget(QLabel('至'));interval.addWidget(self.zmax);form.addRow('建模井段（m）',interval);layout.addLayout(form)
         self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
@@ -92,12 +95,18 @@ class WellRockPhysicsPanel(QWidget):
         form=QFormLayout();self.dry_model=QComboBox()
         for label,value in [('双孔隙 DEM（硬孔＋软孔）','dual_dem'),('单孔隙 DEM','single_dem'),('临界孔隙度模型','cripor')]:self.dry_model.addItem(label,value)
         form.addRow('干岩骨架',self.dry_model);self.order=QComboBox();self.order.addItem('先硬孔后软孔','hard_then_soft');self.order.addItem('先软孔后硬孔','soft_then_hard');form.addRow('双孔隙加孔顺序',self.order)
-        for key,(label,*_) in PARAMETERS.items():self.edit(form,key,label)
+        self.param_sliders={}
+        for key,(label,default_val,low,high) in PARAMETERS.items():
+            self.edit_with_slider(form,key,label,low,high,log_scale=(key in ('alpha_hard','alpha_soft')))
         box.addLayout(form);box.addWidget(QLabel('分层覆盖：每行覆盖一个参数；同一井段可设置多个不同参数。范围为左闭右开，包含建模终点。'))
         self.layers=QTableWidget(0,4);self.layers.setHorizontalHeaderLabels(['起点 m','终点 m','参数','覆盖值']);self.layers.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch);box.addWidget(self.layers)
         row=QHBoxLayout()
+        self.import_layers_btn=QPushButton('按地层导入分段')
+        self.import_layers_btn.setToolTip('从当前井的“地层分层 (Tops)”自动生成各层段的参数覆盖行')
+        self.import_layers_btn.clicked.connect(self.import_layers_from_formations)
         for title,slot in [('添加分层参数',self.add_layer),('删除所选分层',lambda:self.remove_rows(self.layers))]:
             button=QPushButton(title);button.clicked.connect(slot);row.addWidget(button)
+        row.addWidget(self.import_layers_btn)
         box.addLayout(row);form=QFormLayout()
         for key,label in [('salinity_ppm','地层水矿化度（ppm）'),('oil_density','原油参考密度（g/cm³）'),('gas_gravity','天然气相对密度（活油）'),('gor','气油比（L/L；0 为死油）')]:self.edit(form,key,label)
         box.addLayout(form);hint=QLabel('流体体系：油水两相，体积模量按 Reuss 混合。温度、压力和 Sw 在“基础输入”的补充输入中设置；本阶段采用 Gassmann 低频各向同性基线。');hint.setWordWrap(True);box.addWidget(hint)
@@ -136,6 +145,136 @@ class WellRockPhysicsPanel(QWidget):
     def edit(self,form,key,label):
         widget=QLineEdit();self.edits[key]=widget;form.addRow(label,widget)
 
+    def edit_with_slider(self,form,key,label,low,high,*,log_scale=False):
+        import math
+        container=QWidget();vbox=QVBoxLayout(container);vbox.setContentsMargins(0,2,0,4);vbox.setSpacing(3)
+        vbox.setProperty('preserveMargins',True)
+        top=QHBoxLayout();top.setContentsMargins(0,0,0,0);top.setSpacing(8);top.setProperty('preserveMargins',True)
+        title_lbl=QLabel(label)
+        edit=QLineEdit()
+        edit.setProperty('preserveSizePolicy',True)
+        edit.setSizePolicy(QSizePolicy.Policy.Fixed,QSizePolicy.Policy.Fixed)
+        edit.setFixedWidth(92)
+        edit.setAlignment(Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(title_lbl,1);top.addWidget(edit,0)
+        vbox.addLayout(top)
+        bottom=QHBoxLayout();bottom.setContentsMargins(0,0,0,0);bottom.setSpacing(6);bottom.setProperty('preserveMargins',True)
+        slider=QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0,1000)
+        slider.setMinimumWidth(140)
+        self.edits[key]=edit;self.param_sliders[key]=slider
+        s_low=max(float(low),1e-3 if log_scale else float(low))
+        s_high=float(high)
+        if key=='alpha_soft':
+            s_high=min(s_high,0.20)
+        lo_lbl=QLabel(f'{s_low:g}');hi_lbl=QLabel(f'{s_high:g}')
+        for lbl in (lo_lbl,hi_lbl):
+            lbl.setStyleSheet('color: #64748b; font-size: 10px;')
+        bottom.addWidget(lo_lbl);bottom.addWidget(slider,1);bottom.addWidget(hi_lbl)
+        vbox.addLayout(bottom)
+        syncing={'busy':False}
+        def val_to_pos(val):
+            v=min(max(val,s_low),s_high)
+            if log_scale:
+                frac=(math.log10(v)-math.log10(s_low))/max(math.log10(s_high)-math.log10(s_low),1e-9)
+            else:
+                frac=(v-s_low)/max(s_high-s_low,1e-9)
+            return int(round(min(max(frac,0.0),1.0)*1000))
+        def pos_to_val(pos):
+            frac=pos/1000.0
+            if log_scale:
+                return 10.0**(math.log10(s_low)+frac*(math.log10(s_high)-math.log10(s_low)))
+            return s_low+frac*(s_high-s_low)
+        def on_slider(pos):
+            if syncing['busy']:return
+            syncing['busy']=True
+            try:
+                val=pos_to_val(pos)
+                edit.setText(f'{val:.4g}')
+            finally:
+                syncing['busy']=False
+        def on_text(txt):
+            if syncing['busy']:return
+            try:
+                val=float(txt.strip())
+            except ValueError:
+                return
+            syncing['busy']=True
+            try:
+                slider.setValue(val_to_pos(val))
+            finally:
+                syncing['busy']=False
+        slider.valueChanged.connect(on_slider)
+        edit.textChanged.connect(on_text)
+        form.addRow(container)
+
+    def refresh_formation_choices(self):
+        if not hasattr(self,'formation_interval'):return
+        well=self.well_record() or {}
+        formations=list(well.get('formations') or [])
+        self.formation_interval.blockSignals(True)
+        self.formation_interval.clear()
+        self.formation_interval.addItem('全井段',None)
+        for fm in formations:
+            label=f"{fm['name']}  ({float(fm['top_m']):g} ~ {float(fm['base_m']):g} m)"
+            self.formation_interval.addItem(label,(float(fm['top_m']),float(fm['base_m'])))
+        self.formation_interval.setEnabled(bool(formations))
+        self.formation_interval.blockSignals(False)
+
+    def apply_formation_interval(self,*_):
+        if self.loading or not hasattr(self,'formation_interval'):return
+        bounds=self.formation_interval.currentData()
+        if bounds is None:
+            self.use_well_interval()
+        else:
+            top_m,base_m=bounds
+            self.zmin.setText(f'{top_m:g}');self.zmax.setText(f'{base_m:g}')
+
+    def import_layers_from_formations(self):
+        well=self.well_record() or {}
+        formations=list(well.get('formations') or [])
+        if not formations:
+            QMessageBox.information(self,'暂无地层分层','当前井尚未录入或导入地层分层。可在左侧项目树右键该井 → “导入地层分层”或“编辑地层分层”。')
+            return
+        param_labels=[f'{label} ({key})' for key,(label,*_) in PARAMETERS.items()]
+        param_keys=list(PARAMETERS.keys())
+        choice,ok=QInputDialog.getItem(self,'按地层导入分层参数','选择要按地层差异化设置的弹性参数：',param_labels,0,False)
+        if not ok or not choice:
+            return
+        key=param_keys[param_labels.index(choice)]
+        default_val=self.edits[key].text().strip() or str(PARAMETERS[key][1])
+        try:
+            z_lo=float(self.zmin.text());z_hi=float(self.zmax.text())
+        except ValueError:
+            z_lo,z_hi=0.0,1e9
+        added=0
+        self.layers.setRowCount(0)
+        for fm in formations:
+            a=max(float(fm['top_m']),z_lo);b=min(float(fm['base_m']),z_hi)
+            if b<=a:continue
+            self.add_layer({'from':f'{a:g}','to':f'{b:g}'},key,default_val)
+            added+=1
+        self.message.setText(f'已按地层分层导入 {added} 个层段的 {PARAMETERS[key][0]} 覆盖行。' if added else '当前建模井段内没有重叠的地层分层。')
+        self.live_changed()
+
+    def apply_template(self,template_name):
+        if template_name not in RESERVOIR_TEMPLATES:return
+        try:
+            base=self.scheme(for_preview=True)
+        except Exception:
+            base=default_scheme()
+            base['well']=self.well.currentText()
+            base['name']=self.name.text().strip() or base['name']
+            try:
+                base['depth_min']=float(self.zmin.text());base['depth_max']=float(self.zmax.text())
+            except ValueError:
+                pass
+            for k,(combo,edit,unit) in self.bindings.items():
+                base['bindings'][k]=dict(curve=combo.currentData() or '',constant=None if combo.currentData() or not edit.text().strip() else float(edit.text()),unit=unit.currentText())
+        updated=apply_reservoir_template(base,template_name)
+        self.set_scheme(updated)
+        self.message.setText(f'已套用地质模板「{template_name}」：{RESERVOIR_TEMPLATES[template_name]["description"]}')
+
     def well_record(self):
         return next((w for w in getattr(getattr(self.owner,'library',None),'wells',[]) if w['name']==self.well.currentText()),None)
 
@@ -151,6 +290,7 @@ class WellRockPhysicsPanel(QWidget):
         self.well.addItems([w['name'] for w in getattr(getattr(self.owner,'library',None),'wells',[])])
         if selected:self.well.setCurrentText(selected)
         self.well.blockSignals(False);self.refresh_sources(bool(self.well.currentText()) and selected!=self.well.currentText())
+        self.refresh_formation_choices()
         if not selected and self.well.currentText():self.use_well_interval()
         if self.pending_draft and self.pending_draft.get('well') in [self.well.itemText(i) for i in range(self.well.count())]:
             draft=self.pending_draft;self.pending_draft=None;self.restore_draft(draft)
@@ -179,6 +319,7 @@ class WellRockPhysicsPanel(QWidget):
         self.pending_draft=None
         self.use_well_interval()
         self.refresh_sources(True)
+        self.refresh_formation_choices()
 
     def use_well_interval(self):
         refs=(self.well_record() or {}).get('curves',[])

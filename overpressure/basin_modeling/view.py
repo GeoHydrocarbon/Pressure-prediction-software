@@ -77,7 +77,7 @@ class BasinModelingResultView(QWidget):
         self.obs_bht_temp = None
         self.result_no_sekiguchi = None
         self.current_figure: Figure | None = None
-        self.plot_style = default_basin_figure_style(width_cm=26.0, height_cm=16.0, dpi=200)
+        self.plot_style = default_basin_figure_style(width_cm=26.0, height_cm=16.0, dpi=300)
         self._default_size_cm: tuple[float, float] = (26.0, 16.0)
         self._style_customized = False
 
@@ -129,16 +129,22 @@ class BasinModelingResultView(QWidget):
         controls.addStretch()
         self.refresh_button = QPushButton("刷新")
         self.style_button = QPushButton("字体/样式…")
+        self.copy_button = QPushButton("复制图片")
+        self.copy_button.setToolTip("复制当前高清图件到剪贴板（≥300 DPI），可直接 Ctrl+V 粘贴到 Word/PPT")
         self.export_button = QPushButton("导出图件…")
         self.export_all_button = QPushButton("批量导图…")
         self.export_excel_button = QPushButton("导出 Excel…")
+        self.register_well_button = QPushButton("写回井库对比")
+        self.register_well_button.setToolTip("将 0 Ma 模拟孔隙压力/超压/地温/Ro 曲线注册回项目井库，与实测压力、Eaton 及机器学习预测同图叠加对比")
         self.open_dir_button = QPushButton("打开目录")
         for btn in (
             self.refresh_button,
             self.style_button,
+            self.copy_button,
             self.export_button,
             self.export_all_button,
             self.export_excel_button,
+            self.register_well_button,
             self.open_dir_button,
         ):
             controls.addWidget(btn)
@@ -215,6 +221,10 @@ class BasinModelingResultView(QWidget):
         self.ro_table.setAlternatingRowColors(True)
         self.tabs.addTab(self.ro_table, "实测 Ro 标定明细")
 
+        from .widgets import install_table_copy_shortcut
+        for tbl in (self.thickness_table, self.op_table, self.ro_table):
+            install_table_copy_shortcut(tbl)
+
         self.status_label = QLabel("尚未载入 1D 盆地模拟成果。请运行模拟或从项目对象树打开已有成果。")
         self.status_label.setStyleSheet("color: #475569; font-size: 11px;")
         layout.addWidget(self.status_label)
@@ -224,14 +234,37 @@ class BasinModelingResultView(QWidget):
         self.target_edit.editingFinished.connect(self.redraw)
         self.refresh_button.clicked.connect(self.redraw)
         self.style_button.clicked.connect(self.choose_plot_style)
+        self.copy_button.clicked.connect(self.copy_to_clipboard)
         self.export_button.clicked.connect(self.choose_export_current)
         self.export_all_button.clicked.connect(self.choose_export_all)
         self.export_excel_button.clicked.connect(self.choose_export_excel)
+        self.register_well_button.clicked.connect(self.register_curves_to_project_library)
         self.open_dir_button.clicked.connect(self.open_run_dir)
+
+        from ..plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas, value_provider=self._hover_readout)
+        register_plot_style_target(self, "apply_plot_style_inplace")
 
         self._set_loaded(False)
         if run_dir is not None:
             self.load_run(run_dir)
+
+    def _hover_readout(self, ax, x: float, y: float) -> str | None:
+        from .widgets import format_basin_burial_hover
+        key = self.chart_combo.currentData()
+        if self.result is not None and key == "burial_maturity" and self.canvas.figure.axes and ax is self.canvas.figure.axes[0]:
+            return format_basin_burial_hover(self.result, x, y)
+        return None
+
+    def copy_to_clipboard(self) -> None:
+        from ..plot_settings import copy_figure_to_clipboard
+        if self.result is None:
+            return
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.plot_style)
+            self.status_label.setText(f"已复制高清图件到剪贴板（{w} × {h} px，{dpi} DPI），可直接 Ctrl+V 粘贴。")
+        except Exception as exc:
+            QMessageBox.warning(self, "复制图片失败", str(exc))
 
     def _set_loaded(self, loaded: bool) -> None:
         for widget in (
@@ -240,12 +273,34 @@ class BasinModelingResultView(QWidget):
             self.target_edit,
             self.refresh_button,
             self.style_button,
+            self.copy_button,
             self.export_button,
             self.export_all_button,
             self.export_excel_button,
+            self.register_well_button,
             self.open_dir_button,
         ):
             widget.setEnabled(loaded)
+
+    def register_curves_to_project_library(self) -> None:
+        if self.result is None or self.run_dir is None:
+            return
+        from .service import export_present_depth_curves_csv
+        well = (self.summary or {}).get("well_name", "BasinWell")
+        main_win = self.window()
+        registrar = getattr(main_win, "register_basin_curves_to_library", None)
+        try:
+            csv_path, curve_refs = export_present_depth_curves_csv(
+                self.result, well, self.run_dir / f"basin_curves_{well}.csv"
+            )
+            if callable(registrar):
+                registrar(well, curve_refs, open_viewer=True)
+                self.status_label.setText(f"已将 {well} 的 1D 模拟曲线写回项目井库并打开对比：{csv_path.name}")
+            else:
+                self.status_label.setText(f"已导出 1D 模拟深度曲线：{csv_path}")
+                QMessageBox.information(self, "曲线已导出", f"已导出标准深度曲线表：\n{csv_path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "写回井库失败", str(exc))
 
     def select_chart(self, chart_key: str) -> None:
         self.tabs.setCurrentIndex(0)
@@ -471,7 +526,7 @@ class BasinModelingResultView(QWidget):
             self,
             self.plot_style,
             on_apply=self.apply_plot_style_inplace,
-            default_style=default_basin_figure_style(*self._default_size_cm, dpi=200),
+            default_style=default_basin_figure_style(*self._default_size_cm, dpi=300),
         )
         if updated is not None:
             self.apply_plot_style_inplace(updated)
@@ -508,25 +563,27 @@ class BasinModelingResultView(QWidget):
         self.canvas.draw_idle()
         self.status_label.setText(f"当前视图：{self.chart_combo.currentText()}  |  成果路径：{self.run_dir}")
 
-    def export_current_figure(self, target_path: str | Path, dpi: int = 200) -> Path:
+    def export_current_figure(self, target_path: str | Path, dpi: int | None = None) -> Path:
         if self.result is None:
             raise ValueError("尚未载入模拟成果，无法导出。")
         path = Path(target_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        fig = self.canvas.figure if (self.current_figure is not None and self.canvas.figure.axes) else self.build_figure(self.chart_combo.currentData() or "burial_maturity", dpi=dpi)
+        out_dpi = int(dpi or self.plot_style.dpi or 300)
+        fig = self.canvas.figure if (self.current_figure is not None and self.canvas.figure.axes) else self.build_figure(self.chart_combo.currentData() or "burial_maturity", dpi=out_dpi)
         old_dpi = fig.dpi
         try:
-            fig.savefig(path, dpi=dpi)
+            fig.savefig(path, dpi=out_dpi)
         finally:
             fig.set_dpi(old_dpi)
             self.canvas.draw_idle()
         return path
 
-    def export_all_figures(self, target_dir: str | Path, fmt: str = "png", dpi: int = 200) -> list[Path]:
+    def export_all_figures(self, target_dir: str | Path, fmt: str = "png", dpi: int | None = None) -> list[Path]:
         if self.result is None:
             raise ValueError("尚未载入模拟成果，无法导出。")
         out_dir = Path(target_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        out_dpi = int(dpi or self.plot_style.dpi or 300)
         ext = fmt.lower().lstrip(".")
         saved: list[Path] = []
         mapping = (
@@ -537,11 +594,11 @@ class BasinModelingResultView(QWidget):
             ("dashboard_2x2", f"00_综合四图总览.{ext}"),
         )
         for key, filename in mapping:
-            fig = self.build_figure(key, dpi=dpi)
+            fig = self.build_figure(key, dpi=out_dpi)
             apply_figure_style(fig, self.plot_style)
             FigureCanvasAgg(fig)
             target = out_dir / filename
-            fig.savefig(target, dpi=dpi)
+            fig.savefig(target, dpi=out_dpi)
             saved.append(target)
         return saved
 

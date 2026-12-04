@@ -1290,3 +1290,87 @@ def run_basin_job(
     )
     emit("1D 盆地模拟计算与成果导出完成。")
     return out_dir, summary
+
+
+def export_present_depth_curves_csv(
+    result: BasinSimulationResult,
+    well_name: str,
+    out_csv: str | Path,
+) -> tuple[Path, list[dict[str, Any]]]:
+    """Export present-day (0 Ma) 1D basin curves to a standard UTF-8 CSV and return WellLibrary curve refs."""
+    path = Path(out_csv).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    z = np.asarray(result.present_depth_m, dtype=float)
+    order = np.argsort(z, kind="stable")
+    z = z[order]
+    # Deduplicate depths cleanly to satisfy WellLibrary unique-depth contract
+    unique_mask = np.ones(len(z), dtype=bool)
+    if len(z) > 1:
+        unique_mask[1:] = np.diff(np.round(z, 6)) > 0
+    idx = order[unique_mask]
+    z = np.asarray(result.present_depth_m, dtype=float)[idx]
+    pp = np.asarray(result.present_pp_mpa, dtype=float)[idx]
+    hydro = np.asarray(result.present_hydro_mpa, dtype=float)[idx]
+    op_tot = np.asarray(result.present_op_total_mpa, dtype=float)[idx]
+    pc = np.asarray(result.present_pc, dtype=float)[idx]
+    temp = np.asarray(result.present_temp_c, dtype=float)[idx]
+    ro = np.asarray(result.present_ro, dtype=float)[idx]
+    phi_pct = np.asarray(result.present_phi, dtype=float)[idx] * 100.0
+
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "well",
+            "Depth",
+            "Pp_basin",
+            "Hydrostatic_basin",
+            "Overpressure_basin",
+            "PressureCoeff_basin",
+            "Temp_basin",
+            "EasyRo_basin",
+            "Porosity_basin",
+        ])
+        for row_i in range(len(z)):
+            writer.writerow([
+                well_name,
+                f"{float(z[row_i]):.4f}",
+                f"{float(pp[row_i]):.6f}",
+                f"{float(hydro[row_i]):.6f}",
+                f"{float(op_tot[row_i]):.6f}",
+                f"{float(pc[row_i]):.6f}",
+                f"{float(temp[row_i]):.4f}",
+                f"{float(ro[row_i]):.6f}",
+                f"{float(phi_pct[row_i]):.4f}",
+            ])
+
+    d_min = round(float(np.nanmin(z)), 3) if len(z) else 0.0
+    d_max = round(float(np.nanmax(z)), 3) if len(z) else 0.0
+    n_rows = int(len(z))
+    specs = [
+        ("Pp_basin", "Pp_basin", "MPa"),
+        ("Overpressure_basin", "Overpressure_basin", "MPa"),
+        ("PressureCoeff_basin", "PressureCoeff_basin", "dimensionless"),
+        ("Temp_basin", "Temp_basin", "°C"),
+        ("EasyRo_basin", "EasyRo_basin", "%"),
+        ("Porosity_basin", "Porosity_basin", "%"),
+    ]
+    curve_refs: list[dict[str, Any]] = []
+    for name, col, unit in specs:
+        curve_refs.append(
+            {
+                "name": name,
+                "column": col,
+                "unit": unit,
+                "depth_column": "Depth",
+                "depth_unit": "m",
+                "path": str(path),
+                "well_column": "well",
+                "well_value": well_name,
+                "role": "derived",
+                "method": "basin_1d",
+                "rows": n_rows,
+                "depth_min": d_min,
+                "depth_max": d_max,
+            }
+        )
+    return path, curve_refs

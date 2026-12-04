@@ -11,11 +11,17 @@ from sklearn.preprocessing import StandardScaler
 from .config import FEATURES, Project, unit_factor, selected_features, feature_units
 
 
-def read_table(path: Path, *, dtype=None, nrows=None) -> pd.DataFrame:
-    if path.suffix.lower() == ".xlsx":
+def read_table(path: Path, *, dtype=None, nrows=None, import_options=None) -> pd.DataFrame:
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if import_options or suffix in (".txt", ".dat", ".asc", ".las", ".xls"):
+        from .universal_table import read_universal_table
+        df, _ = read_universal_table(path, import_options, dtype=dtype, nrows=nrows)
+        return df
+    if suffix == ".xlsx":
         return pd.read_excel(path, engine="openpyxl", dtype=dtype, nrows=nrows)
-    if path.suffix.lower() != ".csv":
-        raise ValueError("井数据和时深表支持 .xlsx 或 .csv")
+    if suffix != ".csv":
+        raise ValueError("井数据和时深表支持 .xlsx、.xls、.csv、.txt 或 .las")
     for encoding in ("utf-8-sig", "gb18030"):
         try:
             return pd.read_csv(path, encoding=encoding, dtype=dtype, nrows=nrows)

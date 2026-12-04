@@ -343,6 +343,8 @@ class MapView(PlaneLayers,QWidget):
         self.draw_map(preserve=True)
 
     def draw_map(self, preserve=False):
+        from .plot_settings import reset_toolbar_dialogs
+        reset_toolbar_dialogs(self.toolbar)
         previous = (self.ax.get_xlim(), self.ax.get_ylim()) if preserve and hasattr(self, 'ax') and (self.geometry or self.plane_layers) else None
         self.figure.clear()
         self.ax = self.figure.subplots()

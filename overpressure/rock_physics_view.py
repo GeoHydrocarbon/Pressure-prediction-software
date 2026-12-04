@@ -38,6 +38,7 @@ class RockPhysicsResultView(QWidget):
         self.point_size=QDoubleSpinBox();self.point_size.setRange(1,30);self.point_size.setValue(4)
         for label,widget in [('颜色',self.color),('线宽',self.width),('点大小（pt）',self.point_size)]:row.addWidget(QLabel(label));row.addWidget(widget)
         settings=QPushButton('绘图设置…');settings.clicked.connect(self.plot_settings);row.addWidget(settings)
+        copy_btn=QPushButton('复制图片');copy_btn.setToolTip('复制当前高清图件到剪贴板（≥300 DPI）');copy_btn.clicked.connect(self.copy_to_clipboard);row.addWidget(copy_btn)
         export=QPushButton('导出图件…');export.clicked.connect(self.choose_export_figure);row.addWidget(export)
         data_export=QPushButton('导出数据…');data_export.clicked.connect(self.choose_export_data);row.addWidget(data_export);layout.addLayout(row)
         self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
@@ -51,7 +52,18 @@ class RockPhysicsResultView(QWidget):
         self.columns=[];self.rows=[];self.numeric={};self.matrices={};self.populate()
         for combo in (self.mode,self.x,self.y,self.matrix):combo.currentIndexChanged.connect(self.redraw)
         self.color.editingFinished.connect(self.redraw);self.width.valueChanged.connect(self.redraw);self.point_size.valueChanged.connect(self.redraw)
+        from .plot_settings import install_hover_cursor, register_plot_style_target
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, '_apply_style_inplace')
         self.redraw()
+
+    def copy_to_clipboard(self):
+        from .plot_settings import copy_figure_to_clipboard
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.style)
+            self.status.setText(f'已复制高清图件到剪贴板（{w} × {h} px，{dpi} DPI）。')
+        except Exception as exc:
+            QMessageBox.warning(self, '复制图片失败', str(exc))
 
     def populate(self):
         table=self.result.get('table',{});self.columns=list(table.get('columns',[]));self.rows=list(table.get('rows',[]))
@@ -120,14 +132,22 @@ class RockPhysicsResultView(QWidget):
                 ax.set(xlabel=self.display_name(xname) if xname else '样点序号（从 1 开始）',ylabel=self.display_name(name))
             else:ax.text(.5,.5,'请选择可绘制的横轴和纵轴',ha='center',transform=ax.transAxes)
             ax.grid(self.style.grid,alpha=.2)
-        apply_typography(figure,self.style,title_axes=[ax]);old=self.canvas.figure;old.clear();self.canvas.figure=figure;figure.set_canvas(self.canvas);self.figure=figure;self.toolbar.update();self.canvas.draw_idle()
+        apply_typography(figure,self.style,title_axes=[ax])
+        from .plot_settings import replace_canvas_figure
+        self.figure = replace_canvas_figure(self.canvas, self.toolbar, figure)
         warnings=self.result.get('warnings',[])
         summary=f'{self.result.get("model_id", "")} · {len(self.rows):,} 条结果；表格预览最多 20,000 行，导出保留完整数据。'
         self.status.setText(summary+('\n'+'\n'.join(map(str,warnings)) if warnings else ''))
 
+    def _apply_style_inplace(self, new_style):
+        from .plot_settings import apply_style_to_canvas
+        t_axes = [self.canvas.figure.axes[0]] if self.canvas.figure.axes else None
+        self.style = apply_style_to_canvas(self.canvas, self.style, new_style, title_axes=t_axes)
+
     def plot_settings(self):
-        style=edit_figure_style(self,self.style)
-        if style is not None:self.style=style;self.redraw()
+        style = edit_figure_style(self, self.style, on_apply=self._apply_style_inplace)
+        if style is not None:
+            self._apply_style_inplace(style)
 
     def export_data(self,path):
         path=Path(path)

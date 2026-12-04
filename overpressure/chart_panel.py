@@ -6,10 +6,18 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QComboBox,
     QLabel, QFileDialog, QMessageBox, QScrollArea, QStackedWidget, QTableWidget, QTableWidgetItem,
-    QAbstractItemView, QHeaderView, QDialog, QFormLayout, QFontComboBox, QDoubleSpinBox, QSpinBox,
+    QAbstractItemView, QHeaderView, QDialog, QFormLayout, QDoubleSpinBox, QSpinBox,
     QCheckBox, QDialogButtonBox,QTabWidget,QSizePolicy)
 from .plot_frame import PlotResizeControls
-from .plot_settings import TypographyControls,link_dimensions
+from .plot_settings import (
+    TypographyControls,
+    link_dimensions,
+    apply_style_to_canvas,
+    replace_canvas_figure,
+    copy_figure_to_clipboard,
+    install_hover_cursor,
+    register_plot_style_target,
+)
 from .charts import FigureStyle, training_figure, pressure_figure, folds_figure, scatter_figure, export_figure
 from .evaluation import evaluation_table, MAPE_RULE
 from .well_points import ROLE_LABELS, ROLE_ENGLISH
@@ -44,6 +52,7 @@ class ChartPanel(QWidget):
         self.mode.addItem("实测点匹配明细")
         self.well = QComboBox(); controls.addWidget(self.mode); controls.addWidget(self.well)
         self.style_button = QPushButton("绘图设置"); self.style_button.clicked.connect(self.show_plot_settings); controls.addWidget(self.style_button)
+        self.copy_button = QPushButton("复制图片"); self.copy_button.setToolTip("复制当前高清图件到剪贴板（≥300 DPI），可直接 Ctrl+V 粘贴到 Word/PPT"); self.copy_button.clicked.connect(self.copy_to_clipboard); controls.addWidget(self.copy_button)
         self.export_button = QPushButton("导出图片"); self.export_button.clicked.connect(self.export); controls.addWidget(self.export_button)
         self.table_export = QPushButton("导出指标表"); self.table_export.clicked.connect(self.export_metrics); controls.addWidget(self.table_export)
         controls.addStretch(); options.addLayout(controls)
@@ -71,7 +80,16 @@ class ChartPanel(QWidget):
         self.note = QLabel("MAPE 按百分比显示；真实值为零的点仅从 MAPE 中排除，并单列数量；接近零时 MAPE 可能偏大。R² 无法定义时显示 —，允许负值。整体指标按有效采样点汇总。")
         self.note.setWordWrap(True); layout.addWidget(self.note); self.note.hide()
         self.mode.currentIndexChanged.connect(self.redraw); self.well.currentTextChanged.connect(self.redraw)
+        install_hover_cursor(self.canvas)
+        register_plot_style_target(self, "apply_style")
         self.redraw()
+
+    def copy_to_clipboard(self):
+        try:
+            w, h, dpi = copy_figure_to_clipboard(self.canvas, self.style)
+            self.context.setText(f"已复制高清图件到剪贴板（{w} × {h} px，{dpi} DPI），可直接 Ctrl+V 粘贴。")
+        except Exception as exc:
+            QMessageBox.warning(self, "复制图片失败", str(exc))
 
     def set_preview_lock(self,checked):
         self.image_ratio_locked=bool(checked);self.aspect_preview.lock_ratio=bool(checked)
@@ -213,14 +231,26 @@ class ChartPanel(QWidget):
         else:
             figure = Figure(figsize=(8, 5), layout="constrained")
             figure.subplots().text(.5, .5, "No data for this view", ha="center", va="center", transform=figure.axes[0].transAxes)
-        self.canvas.figure.clear(); self.canvas.figure = figure; figure.set_canvas(self.canvas)
-        self.aspect_preview.set_plot_size(self.style.width_cm,self.style.height_cm)
-        self.toolbar.update(); self.canvas.draw_idle()
+        replace_canvas_figure(self.canvas, self.toolbar, figure, redraw=False)
+        self.aspect_preview.set_plot_size(self.style.width_cm, self.style.height_cm)
+        self.canvas.draw_idle()
 
     def apply_style(self, style, persist=True):
         style.validate()
-        if persist: style.save(self.settings_path)
-        self.style = style; self.redraw()
+        if persist:
+            style.save(self.settings_path)
+        old = self.style
+        self.style = style
+        needs_rebuild = (
+            not self.canvas.figure.axes
+            or self.mode.currentIndex() in (4, 5)
+            or round(float(style.point_size), 3) != round(float(old.point_size), 3)
+            or round(float(style.alpha), 3) != round(float(old.alpha), 3)
+        )
+        if needs_rebuild:
+            self.redraw()
+        else:
+            apply_style_to_canvas(self.canvas, old, style, aspect_preview=self.aspect_preview)
 
     def create_style_dialog(self):
         dialog = QDialog(self); dialog.setWindowTitle("绘图设置 · 预览与导出共用");dialog.resize(640,600)
@@ -259,7 +289,14 @@ class ChartPanel(QWidget):
         polish_layouts(dialog)
         return bound_plot_dialog(dialog)
 
-    def show_plot_settings(self): self.create_style_dialog().exec()
+    def show_plot_settings(self):
+        dialog = self.create_style_dialog()
+        try:
+            dialog.exec()
+        finally:
+            if hasattr(dialog, "screen_guard"):
+                dialog.screen_guard.detach()
+            dialog.deleteLater()
 
     def export(self):
         path, _ = QFileDialog.getSaveFileName(self, "导出当前图表", "pressure_chart.png", "PNG 图片 (*.png);;SVG 矢量图 (*.svg);;PDF 图件 (*.pdf)")
