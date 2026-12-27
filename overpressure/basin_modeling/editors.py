@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 from PySide6.QtCore import Qt
@@ -11,6 +11,7 @@ from PySide6.QtGui import QBrush, QColor, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -40,7 +41,14 @@ from matplotlib.figure import Figure
 
 from ..charts import FigureStyle
 from ..plot_frame import PlotResizeControls
-from ..ui_style import AspectPreview, WindowBoundsGuard
+from ..ui_style import AspectPreview, WindowBoundsGuard, cleanup_dialog
+from .guo_overpressure import (
+    PALEO_PRESSURE_KIND_CHOICES,
+    PALEO_PRESSURE_ROLE_CHOICES,
+    TECTONIC_PHASE_STRATEGY_CHOICES,
+    TECTONIC_POROSITY_MODE_CHOICES,
+    PaleoPressurePoint,
+)
 from .kinetics import KINETIC_PRESETS, build_kinetic_presets
 from .lithology import BASINMOD_LITHOLOGIES, LITHOLOGY_CN_NAMES, LITHOLOGY_COLORS, LITHOLOGY_ORDER
 from .plotting import (
@@ -62,7 +70,7 @@ from .service import (
     export_table_rows_to_file,
     import_table_rows_from_file,
 )
-from .solver import compute_rifting_heat_flow_history
+from .solver import compute_rifting_heat_flow_details, compute_rifting_heat_flow_history
 
 
 PICKER_LIST_QSS = (
@@ -825,26 +833,32 @@ class StratigraphyDialog(QDialog):
         if col == 6:
             cur = self.table.item(row, col).text().strip() if self.table.item(row, col) else ""
             dlg = LithologyPickerDialog(self._orig_lith_map, current_name=cur, parent=self)
-            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_name:
-                self.table.push_undo_snapshot()
-                self.table.blockSignals(True)
-                self.table.setItem(row, col, self.table.make_item(dlg.selected_name, col))
-                self.table.blockSignals(False)
-                self.table.commit_snapshot()
+            try:
+                if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_name:
+                    self.table.push_undo_snapshot()
+                    self.table.blockSignals(True)
+                    self.table.setItem(row, col, self.table.make_item(dlg.selected_name, col))
+                    self.table.blockSignals(False)
+                    self.table.commit_snapshot()
+            finally:
+                cleanup_dialog(dlg)
         elif col == 7:
             cur = self.table.item(row, col).text().strip() if self.table.item(row, col) else ""
             dlg = KerogenPickerDialog(self._kinetic_presets_dict, current_name=cur, parent=self)
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                self.table.push_undo_snapshot()
-                self.table.blockSignals(True)
-                self.table.setItem(row, col, self.table.make_item(dlg.selected_name, col))
-                # Auto-fill default HI if HI cell is blank and a kerogen model was selected
-                hi_it = self.table.item(row, 9)
-                hi_txt = hi_it.text().strip() if hi_it else ""
-                if dlg.selected_name and dlg.selected_default_hi is not None and not hi_txt:
-                    self.table.setItem(row, 9, self.table.make_item(f"{dlg.selected_default_hi:g}", 9, align_right=True))
-                self.table.blockSignals(False)
-                self.table.commit_snapshot()
+            try:
+                if dlg.exec() == QDialog.DialogCode.Accepted:
+                    self.table.push_undo_snapshot()
+                    self.table.blockSignals(True)
+                    self.table.setItem(row, col, self.table.make_item(dlg.selected_name, col))
+                    # Auto-fill default HI if HI cell is blank and a kerogen model was selected
+                    hi_it = self.table.item(row, 9)
+                    hi_txt = hi_it.text().strip() if hi_it else ""
+                    if dlg.selected_name and dlg.selected_default_hi is not None and not hi_txt:
+                        self.table.setItem(row, 9, self.table.make_item(f"{dlg.selected_default_hi:g}", 9, align_right=True))
+                    self.table.blockSignals(False)
+                    self.table.commit_snapshot()
+            finally:
+                cleanup_dialog(dlg)
 
     def _populate(self, payload: dict[str, Any]) -> None:
         src_map = {str(s.get("formation", "")): s for s in payload.get("source_rocks", [])}
@@ -923,7 +937,11 @@ class StratigraphyDialog(QDialog):
         try:
             events, _ = self.collect()
             fig = build_strat_column_figure(events, dpi=110)
-            QuickPlotDialog("地层柱状图预览 (Stratigraphy)", fig, "stratigraphy_column.png", parent=self).exec()
+            dlg = QuickPlotDialog("地层柱状图预览 (Stratigraphy)", fig, "stratigraphy_column.png", parent=self)
+            try:
+                dlg.exec()
+            finally:
+                cleanup_dialog(dlg)
         except Exception as exc:
             QMessageBox.warning(self, "无法预览地层柱状图", str(exc))
 
@@ -1266,7 +1284,11 @@ class LithologyMixDialog(QDialog):
             ax.set_title("各层位 / 自定义混合岩性配比组成", fontsize=11.5, fontweight="bold", color="#1E3A5F")
             ax.legend(fontsize=8.2, loc="lower center", bbox_to_anchor=(0.5, -0.22), ncol=4)
             ax.grid(True, axis="x", linestyle=":", alpha=0.5)
-            QuickPlotDialog("岩性配比柱状预览 (Lithology Mix)", fig, "lithology_mix.png", parent=self).exec()
+            dlg = QuickPlotDialog("岩性配比柱状预览 (Lithology Mix)", fig, "lithology_mix.png", parent=self)
+            try:
+                dlg.exec()
+            finally:
+                cleanup_dialog(dlg)
         except Exception as exc:
             QMessageBox.warning(self, "无法预览岩性配比图", str(exc))
 
@@ -1490,7 +1512,11 @@ class TwoColumnCalibrationDialog(QDialog):
             ax.set_title(self.windowTitle(), fontsize=11.5, fontweight="bold", color="#1E3A5F")
             ax.grid(True, ls=":", alpha=0.5)
 
-        QuickPlotDialog(f"数据预览 · {self.windowTitle()}", fig, f"{self._plot_kind}_preview.png", parent=self).exec()
+        dlg = QuickPlotDialog(f"数据预览 · {self.windowTitle()}", fig, f"{self._plot_kind}_preview.png", parent=self)
+        try:
+            dlg.exec()
+        finally:
+            cleanup_dialog(dlg)
 
     def collect_pairs(self) -> list[tuple[float, float]]:
         out: list[tuple[float, float]] = []
@@ -1523,14 +1549,21 @@ class TwoColumnCalibrationDialog(QDialog):
 # ---------------------------------------------------------------------------
 
 class RiftingHeatFlowDialog(QDialog):
-    """McKenzie (1978) / Jarvis-McKenzie multi-episode rifting heat flow configuration dialog."""
+    """BasinMod 1-D aligned McKenzie multi-episode rifting heat flow dialog anchored to present-day 0 Ma heat flow."""
 
-    COLS = ("裂陷开始\nAge Start (Ma)", "裂陷结束\nAge End (Ma)", "拉伸因子\nBeta (β)", "背景热流\nq0 (mW/m²)", "岩石圈厚度\n(km)")
+    COLS = ("裂陷开始\nAge Start (Ma)", "裂陷结束\nAge End (Ma)", "拉伸因子\nBeta (β)", "岩石圈厚度\n(km)")
 
-    def __init__(self, episodes: list[dict[str, float]], max_age_ma: float = 65.0, parent: QWidget | None = None):
+    def __init__(
+        self,
+        episodes: list[dict[str, float]],
+        max_age_ma: float = 65.0,
+        parent: QWidget | None = None,
+        *,
+        present_hf_mw_m2: float | None = None,
+    ):
         super().__init__(parent)
-        self.setWindowTitle("Rifting Heat Flow 裂谷拉张热流模型 (McKenzie)")
-        self.resize(720, 520)
+        self.setWindowTitle("Rifting Heat Flow 裂谷拉张热流模型 (BasinMod / McKenzie)")
+        self.resize(740, 560)
         self._max_age = max(float(max_age_ma), 10.0)
 
         root = QVBoxLayout(self)
@@ -1538,16 +1571,40 @@ class RiftingHeatFlowDialog(QDialog):
         root.setSpacing(8)
 
         note = QLabel(
-            "基于 McKenzie (1978) 岩石圈均一拉伸热沉降模型：同裂陷期热流由 q0 线性抬升至 β·q0，裂后按热衰减时间常数 τ = a²/(π²κ) 衰减。支持多期裂陷叠加与 Ctrl+Z/Y 撤销。"
+            "与 BasinMod 1-D 一致：设定「现今基底热流 (0 Ma)」与各期裂陷起止年龄和拉伸因子 β，软件按 McKenzie 热衰减模型自动反算裂陷前平衡背景热流 q₀ = q(0)/F(0)，保证 0 Ma 严格等于现今热流。"
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #334155; font-size: 11px;")
         root.addWidget(note)
 
-        self.table = SpreadsheetTable(0, len(self.COLS), highlight_cols={0, 1, 2, 3}, parent=self)
+        eps = episodes if episodes else default_rifting_episodes()
+        init_present = present_hf_mw_m2
+        if init_present is None and eps:
+            init_present = eps[0].get("present_hf_mw_m2", eps[0].get("base_hf_mw_m2", 42.15))
+        init_present = float(init_present if init_present is not None else 42.15)
+
+        anchor_row = QHBoxLayout()
+        anchor_row.setSpacing(10)
+        anchor_row.addWidget(QLabel("现今基底热流 (Present day heat flow, 0 Ma)："))
+        self.present_hf_spin = QDoubleSpinBox()
+        self.present_hf_spin.setRange(5.0, 250.0)
+        self.present_hf_spin.setDecimals(2)
+        self.present_hf_spin.setSuffix(" mW/m²")
+        self.present_hf_spin.setMinimumWidth(130)
+        self.present_hf_spin.setValue(init_present)
+        anchor_row.addWidget(self.present_hf_spin)
+        self.summary_badge = QLabel("")
+        self.summary_badge.setObjectName("statusMessage")
+        self.summary_badge.setStyleSheet(
+            "background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 3px; "
+            "padding: 4px 8px; color: #1E3A8A; font-size: 11px; font-weight: 600;"
+        )
+        anchor_row.addWidget(self.summary_badge, 1)
+        root.addLayout(anchor_row)
+
+        self.table = SpreadsheetTable(0, len(self.COLS), highlight_cols={0, 1, 2}, parent=self)
         self.table.setHorizontalHeaderLabels(list(self.COLS))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        eps = episodes if episodes else default_rifting_episodes()
         self.table.blockSignals(True)
         self.table.setRowCount(len(eps))
         for r, ep in enumerate(eps):
@@ -1555,7 +1612,6 @@ class RiftingHeatFlowDialog(QDialog):
                 f"{float(ep.get('rift_start_ma', 50.0)):g}",
                 f"{float(ep.get('rift_end_ma', 32.0)):g}",
                 f"{float(ep.get('beta', 1.35)):g}",
-                f"{float(ep.get('base_hf_mw_m2', 42.15)):g}",
                 f"{float(ep.get('litho_thickness_km', 125.0)):g}",
             )
             for c, txt in enumerate(vals):
@@ -1594,6 +1650,7 @@ class RiftingHeatFlowDialog(QDialog):
         add_btn.clicked.connect(self._add_episode)
         del_btn.clicked.connect(self.table.delete_selected_rows)
         refresh_btn.clicked.connect(self._redraw_curve)
+        self.present_hf_spin.valueChanged.connect(self._redraw_curve)
         self.table.itemChanged.connect(self._redraw_curve)
         ok_btn.clicked.connect(self._on_accept)
         cancel_btn.clicked.connect(self.reject)
@@ -1601,38 +1658,40 @@ class RiftingHeatFlowDialog(QDialog):
         self._redraw_curve()
         self.screen_guard = WindowBoundsGuard(self)
 
+    def present_hf_value(self) -> float:
+        return float(self.present_hf_spin.value())
+
     def _add_episode(self) -> None:
         r = self.table.insert_blank_row(self.table.rowCount())
         self.table.blockSignals(True)
-        for c, txt in enumerate(("30", "20", "1.2", "42.15", "125")):
+        for c, txt in enumerate(("30", "20", "1.2", "125")):
             self.table.setItem(r, c, self.table.make_item(txt, c, align_right=True))
         self.table.blockSignals(False)
         self.table.commit_snapshot()
         self._redraw_curve()
 
     def collect_episodes(self) -> list[dict[str, float]]:
+        q_present = float(self.present_hf_spin.value())
         out: list[dict[str, float]] = []
         for r in range(self.table.rowCount()):
-            vals = [self.table.item(r, c).text().strip() if self.table.item(r, c) else "" for c in range(5)]
+            vals = [self.table.item(r, c).text().strip() if self.table.item(r, c) else "" for c in range(4)]
             if not any(vals):
                 continue
             try:
                 t_start = float(vals[0])
                 t_end = float(vals[1])
                 beta = float(vals[2])
-                q0 = float(vals[3])
-                litho_km = float(vals[4] or "125")
+                litho_km = float(vals[3] or "125")
             except ValueError as exc:
                 raise ValueError(f"第 {r + 1} 行裂谷参数必须为数值。") from exc
             if beta < 1.0:
                 raise ValueError(f"第 {r + 1} 行拉伸因子 β 必须 ≥ 1.0。")
-            if q0 <= 0:
-                raise ValueError(f"第 {r + 1} 行背景热流必须大于 0。")
             out.append({
                 "rift_start_ma": max(t_start, t_end),
                 "rift_end_ma": min(t_start, t_end),
                 "beta": beta,
-                "base_hf_mw_m2": q0,
+                "present_hf_mw_m2": q_present,
+                "base_hf_mw_m2": q_present,
                 "litho_thickness_km": max(litho_km, 30.0),
             })
         if not out:
@@ -1648,16 +1707,30 @@ class RiftingHeatFlowDialog(QDialog):
             eps = self.collect_episodes()
             max_a = max([self._max_age, *(e["rift_start_ma"] + 5.0 for e in eps)])
             ages = np.linspace(max_a, 0.0, 200)
-            q_vals = compute_rifting_heat_flow_history(ages, eps)
+            q_vals, q0_val, q_now, q_peak = compute_rifting_heat_flow_details(
+                ages,
+                eps,
+                present_hf_mw_m2=self.present_hf_value(),
+            )
+            self.summary_badge.setText(
+                f"反算裂前 q₀ = {q0_val:.2f}  |  峰值 = {q_peak:.2f}  |  0 Ma = {q_now:.2f} mW/m²"
+            )
             ax.plot(ages, q_vals, color="#DC2626", lw=2.0, label="McKenzie 裂谷热流 q(t)")
+            ax.axhline(q0_val, color="#64748B", lw=1.0, ls="--", label=f"反算裂前 q0 = {q0_val:.2f} mW/m²")
             ax.fill_between(ages, np.min(q_vals) * 0.95, q_vals, color="#FCA5A5", alpha=0.25)
             ax.invert_xaxis()
             ax.set_xlabel("地质年代 Age (Ma)", fontsize=9.5)
             ax.set_ylabel("基底热流 (mW/m²)", fontsize=9.5)
-            ax.set_title(f"生成的裂谷基底热流史（现今 0 Ma = {q_vals[-1]:.2f} mW/m²）", fontsize=10.5, fontweight="bold", color="#1E3A5F")
+            ax.set_title(
+                f"裂谷基底热流史（现今 0 Ma 锁定 = {q_now:.2f} mW/m²，反算 q0 = {q0_val:.2f} mW/m²）",
+                fontsize=10.5,
+                fontweight="bold",
+                color="#1E3A5F",
+            )
             ax.grid(True, ls=":", alpha=0.5)
             ax.legend(fontsize=8.5, loc="upper right")
         except Exception as exc:
+            self.summary_badge.setText(f"参数无效：{exc}")
             ax.text(0.5, 0.5, str(exc), ha="center", va="center", color="#B91C1C", fontsize=9)
         self.canvas.draw_idle()
 
@@ -1812,20 +1885,31 @@ class ThermalOptionsDialog(QDialog):
         return line
 
     def _get_present_hf(self) -> float:
+        mode = self.model_combo.currentData() if hasattr(self, "model_combo") else None
+        if mode == "rifting" and self._rifting_episodes:
+            val = self._rifting_episodes[0].get("present_hf_mw_m2", self._rifting_episodes[0].get("base_hf_mw_m2"))
+            if val is not None:
+                return float(val)
         if not self._hf_rows:
             return 45.0
         nearest = min(self._hf_rows, key=lambda r: abs(float(r["age_ma"])))
         return float(nearest["heat_flow_mw_m2"])
 
     def _sync_present_hf_to_rows(self, val: float) -> None:
+        v = float(val)
         if not self._hf_rows:
-            self._hf_rows = [{"age_ma": 0.0, "heat_flow_mw_m2": float(val)}]
-            return
-        nearest = min(self._hf_rows, key=lambda r: abs(float(r["age_ma"])))
-        if abs(float(nearest["age_ma"])) < 1e-6:
-            nearest["heat_flow_mw_m2"] = float(val)
+            self._hf_rows = [{"age_ma": 0.0, "heat_flow_mw_m2": v}]
         else:
-            self._hf_rows.insert(0, {"age_ma": 0.0, "heat_flow_mw_m2": float(val)})
+            nearest = min(self._hf_rows, key=lambda r: abs(float(r["age_ma"])))
+            if abs(float(nearest["age_ma"])) < 1e-6:
+                nearest["heat_flow_mw_m2"] = v
+            else:
+                self._hf_rows.insert(0, {"age_ma": 0.0, "heat_flow_mw_m2": v})
+        for ep in self._rifting_episodes:
+            ep["present_hf_mw_m2"] = v
+            ep["base_hf_mw_m2"] = v
+        if hasattr(self, "model_combo") and self.model_combo.currentData() == "rifting":
+            self._sync_mode_ui()
 
     def _sync_mode_ui(self) -> None:
         mode = self.model_combo.currentData() or "transient"
@@ -1834,7 +1918,7 @@ class ThermalOptionsDialog(QDialog):
         is_hf_table = mode in ("steady_state", "transient")
 
         self.hf_edit_btn.setEnabled(is_hf_table)
-        self.present_hf_spin.setEnabled(is_hf_table)
+        self.present_hf_spin.setEnabled(is_hf_table or is_rift)
         self.grad_spin.setEnabled(is_grad)
         self.grad_edit_btn.setEnabled(is_grad)
         self.rifting_btn.setEnabled(is_rift)
@@ -1852,9 +1936,13 @@ class ThermalOptionsDialog(QDialog):
             extra = f"{len(self._grad_rows)} 个梯度史点" if self._grad_rows else f"恒定 {self.grad_spin.value():.2f} °C/100m"
             self.info_label.setText(f"当前模式：地温梯度法 ({extra})。")
         elif is_rift:
-            q0_now = float(compute_rifting_heat_flow_history(np.array([0.0]), self._rifting_episodes)[0])
+            _, q0_pre, q_now, q_peak = compute_rifting_heat_flow_details(
+                np.array([0.0], dtype=float),
+                self._rifting_episodes,
+                present_hf_mw_m2=self.present_hf_spin.value(),
+            )
             self.info_label.setText(
-                f"当前模式：裂谷热流模型（{len(self._rifting_episodes)} 期裂陷，计算得现今 0 Ma 热流 = {q0_now:.2f} mW/m²）。"
+                f"当前模式：裂谷热流模型（{len(self._rifting_episodes)} 期裂陷，现今 0 Ma = {q_now:.2f} mW/m² → 自动反算裂前 q₀ = {q0_pre:.2f}，峰值 = {q_peak:.2f} mW/m²）。"
             )
         elif mode == "steady_state":
             self.info_label.setText(f"当前模式：稳态热流法（{len(self._hf_rows)} 个热流控制点，忽略热容瞬态项）。")
@@ -1873,13 +1961,16 @@ class ThermalOptionsDialog(QDialog):
             plot_kind="swit",
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            pairs = dlg.collect_pairs()
-            self._swit_rows = [{"age_ma": a, "temp_c": t} for a, t in pairs]
-            if pairs:
-                nearest = min(pairs, key=lambda p: abs(p[0]))
-                self.swit_spin.setValue(nearest[1])
-            self._sync_mode_ui()
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                pairs = dlg.collect_pairs()
+                self._swit_rows = [{"age_ma": a, "temp_c": t} for a, t in pairs]
+                if pairs:
+                    nearest = min(pairs, key=lambda p: abs(p[0]))
+                    self.swit_spin.setValue(nearest[1])
+                self._sync_mode_ui()
+        finally:
+            cleanup_dialog(dlg)
 
     def _edit_hf_table(self) -> None:
         rows = [(float(r["age_ma"]), float(r["heat_flow_mw_m2"])) for r in self._hf_rows]
@@ -1891,14 +1982,17 @@ class ThermalOptionsDialog(QDialog):
             plot_kind="heat_flow",
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            pairs = dlg.collect_pairs()
-            if pairs:
-                self._hf_rows = [{"age_ma": a, "heat_flow_mw_m2": q} for a, q in pairs]
-                self.present_hf_spin.blockSignals(True)
-                self.present_hf_spin.setValue(self._get_present_hf())
-                self.present_hf_spin.blockSignals(False)
-                self._sync_mode_ui()
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                pairs = dlg.collect_pairs()
+                if pairs:
+                    self._hf_rows = [{"age_ma": a, "heat_flow_mw_m2": q} for a, q in pairs]
+                    self.present_hf_spin.blockSignals(True)
+                    self.present_hf_spin.setValue(self._get_present_hf())
+                    self.present_hf_spin.blockSignals(False)
+                    self._sync_mode_ui()
+        finally:
+            cleanup_dialog(dlg)
 
     def _edit_grad_table(self) -> None:
         rows = [(float(r["age_ma"]), float(r["gradient_c_per_100m"])) for r in self._grad_rows]
@@ -1912,19 +2006,35 @@ class ThermalOptionsDialog(QDialog):
             plot_kind="gradient",
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            pairs = dlg.collect_pairs()
-            self._grad_rows = [{"age_ma": a, "gradient_c_per_100m": g} for a, g in pairs]
-            if pairs:
-                nearest = min(pairs, key=lambda p: abs(p[0]))
-                self.grad_spin.setValue(nearest[1])
-            self._sync_mode_ui()
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                pairs = dlg.collect_pairs()
+                self._grad_rows = [{"age_ma": a, "gradient_c_per_100m": g} for a, g in pairs]
+                if pairs:
+                    nearest = min(pairs, key=lambda p: abs(p[0]))
+                    self.grad_spin.setValue(nearest[1])
+                self._sync_mode_ui()
+        finally:
+            cleanup_dialog(dlg)
 
     def _edit_rifting(self) -> None:
-        dlg = RiftingHeatFlowDialog(self._rifting_episodes, max_age_ma=self._max_age, parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._rifting_episodes = dlg.collect_episodes()
-            self._sync_mode_ui()
+        dlg = RiftingHeatFlowDialog(
+            self._rifting_episodes,
+            max_age_ma=self._max_age,
+            parent=self,
+            present_hf_mw_m2=self.present_hf_spin.value(),
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._rifting_episodes = dlg.collect_episodes()
+                q_now = dlg.present_hf_value()
+                self.present_hf_spin.blockSignals(True)
+                self.present_hf_spin.setValue(q_now)
+                self.present_hf_spin.blockSignals(False)
+                self._sync_present_hf_to_rows(q_now)
+                self._sync_mode_ui()
+        finally:
+            cleanup_dialog(dlg)
 
     def _calculate_hf_from_bht(self) -> None:
         try:
@@ -1935,8 +2045,10 @@ class ThermalOptionsDialog(QDialog):
             rmse = res["bht_rmse_c"]
             old_q = self._get_present_hf()
             self.present_hf_spin.setValue(q_best)
-            if self.model_combo.currentData() == "rifting" and self._rifting_episodes:
-                self._rifting_episodes[0]["base_hf_mw_m2"] = q_best
+            for ep in self._rifting_episodes:
+                ep["present_hf_mw_m2"] = q_best
+                ep["base_hf_mw_m2"] = q_best
+            self._sync_mode_ui()
             self.info_label.setText(
                 f"已根据 {res['bht_count']} 个实测 BHT 反算现今热流：{q_best:.2f} mW/m²（原 {old_q:.2f}，拟合 RMSE = {rmse:.2f} °C）。"
             )
@@ -1961,21 +2073,35 @@ class ThermalOptionsDialog(QDialog):
             ax.grid(True, ls=":", alpha=0.5)
         elif mode == "rifting":
             ages = np.linspace(max(self._max_age, 60.0), 0.0, 200)
-            q_vals = compute_rifting_heat_flow_history(ages, self._rifting_episodes)
+            q_vals, q0_pre, q_now, q_peak = compute_rifting_heat_flow_details(
+                ages,
+                self._rifting_episodes,
+                present_hf_mw_m2=self.present_hf_spin.value(),
+            )
             fig = Figure(figsize=(7.2, 4.5), dpi=110, layout="constrained", facecolor="#FFFFFF")
             ax = fig.add_subplot(111)
             ax.plot(ages, q_vals, color="#DC2626", lw=2.2, label="Rifting Heat Flow (McKenzie)")
+            ax.axhline(q0_pre, color="#64748B", lw=1.0, ls="--", label=f"反算裂前 q0 = {q0_pre:.2f} mW/m²")
             ax.fill_between(ages, np.min(q_vals) * 0.95, q_vals, color="#FCA5A5", alpha=0.25)
             ax.invert_xaxis()
             ax.set_xlabel("地质年代 Age (Ma)")
             ax.set_ylabel("基底热流 (mW/m²)")
-            ax.set_title("裂谷拉伸热流演化曲线 (Rifting Heat Flow)", fontsize=11.5, fontweight="bold", color="#1E3A5F")
+            ax.set_title(
+                f"裂谷拉伸热流演化曲线（现今 0 Ma = {q_now:.2f}，峰值 = {q_peak:.2f} mW/m²）",
+                fontsize=11.5,
+                fontweight="bold",
+                color="#1E3A5F",
+            )
             ax.grid(True, ls=":", alpha=0.5)
             ax.legend(fontsize=8.5)
         else:
             fig = build_heat_flow_preview_figure(self._hf_rows, dpi=110)
 
-        QuickPlotDialog("热史曲线预览 (Thermal Graphic)", fig, "thermal_history.png", parent=self).exec()
+        dlg = QuickPlotDialog("热史曲线预览 (Thermal Graphic)", fig, "thermal_history.png", parent=self)
+        try:
+            dlg.exec()
+        finally:
+            cleanup_dialog(dlg)
 
     def collect_thermal_settings(self) -> dict[str, Any]:
         return {
@@ -1995,3 +2121,543 @@ class ThermalOptionsDialog(QDialog):
 
 # Backward-compatible alias
 HeatFlowSwitDialog = ThermalOptionsDialog
+
+
+class PaleoPressureDialog(QDialog):
+    """Streamlined table editor for fluid-inclusion paleo-pressure & tectonic expulsion constraints.
+
+    Shows 5 intuitive core columns by default (Formation, Age, Paleo-Pressure, Role, Note) and
+    keeps 4 advanced columns (Pressure Kind, End Age Window, Phase Strategy, Porosity Mode)
+    behind an optional toggle so users are never overwhelmed or greeted by clipped headers.
+    """
+
+    _CORE_HEADERS = (
+        "目标层位",
+        "现今深度 (m)",
+        "年龄 (Ma)",
+        "古压力 (MPa)",
+        "用途",
+        "压力类型",
+        "结束年龄 (Ma)",
+        "排出策略",
+        "孔隙假设",
+        "备注",
+    )
+    _COL_WIDTHS = (132, 122, 112, 134, 138, 136, 134, 114, 128, 185)
+    _ADV_COLS = (5, 6, 7, 8)
+
+    _SHORT_KIND_CHOICES: tuple[tuple[str, str, str], ...] = (
+        ("pp", "孔隙压力 Pp", "总孔隙流体压力 Pp (MPa)，包裹体古压力默认即为此项"),
+        ("dp", "超压 ΔP", "剩余孔隙流体压力 ΔP = Pp - Ph (MPa)"),
+        ("pc", "压力系数 PC", "压力系数 PC = Pp / Ph（无量纲）"),
+    )
+    _SHORT_ROLE_CHOICES: tuple[tuple[str, str, str], ...] = (
+        ("calibration", "仅标定对比", "仅在图件上叠加测点与残差，不干预正演曲线"),
+        ("tectonic_expulsion", "构造排烃泄压", "当计算压力 > 目标值时触发单向泄压并反算残留油气"),
+    )
+    _SHORT_PHASE_CHOICES: tuple[tuple[str, str, str], ...] = (
+        ("gas_first", "气优先", "天然气优先排出（默认，符合郭论文第四章认识）"),
+        ("proportional", "按比例同排", "油、气按排烃前地下体积比例同步排出"),
+        ("free_gas_only", "仅排游离气", "仅允许游离天然气排出，原油全部保留"),
+    )
+    _SHORT_POROSITY_CHOICES: tuple[tuple[str, str, str], ...] = (
+        ("auto", "自动", "埋藏期继承模型设置；抬升剥蚀期自动按情形 A 保持孔隙度"),
+        ("keep_porosity", "情形A-不变", "排烃后孔隙度保持不变（式 2-27 / 式 4-40）"),
+        ("compact_closure", "情形B-闭合", "排烃后上覆压实闭合前期消耗的干酪根空间（式 2-29 / 式 4-49）"),
+    )
+
+    def __init__(
+        self,
+        well_name: str,
+        formation_names: list[str],
+        points: list[dict[str, Any]] | None = None,
+        parent: QWidget | None = None,
+        *,
+        source_formations: list[str] | None = None,
+        formation_ages: Mapping[str, float] | None = None,
+        formation_depths: Mapping[str, tuple[float, float]] | None = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(f"古压力实测与构造排烃约束点 · {well_name}")
+        self.resize(980, 520)
+        self._formations = [str(f).strip() for f in (formation_names or []) if str(f).strip()] or ["Es4scs"]
+        self._source_formations = [
+            str(f).strip() for f in (source_formations or []) if str(f).strip() in self._formations
+        ]
+        self._default_fm = self._source_formations[0] if self._source_formations else self._formations[-1]
+        self._formation_ages: dict[str, float] = {
+            str(k).strip(): float(v) for k, v in (formation_ages or {}).items() if v is not None
+        }
+        self._formation_depths: dict[str, tuple[float, float]] = {
+            str(k).strip(): (float(v[0]), float(v[1]))
+            for k, v in (formation_depths or {}).items()
+            if v is not None and len(v) == 2
+        }
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        # Context-aware concise guidance banner
+        if self._source_formations:
+            src_parts = []
+            for sfm in self._source_formations[:3]:
+                age_s = self._formation_ages.get(sfm)
+                dep_r = self._formation_depths.get(sfm)
+                info_bits = []
+                if dep_r is not None:
+                    info_bits.append(f"{dep_r[0]:g}~{dep_r[1]:g} m")
+                if age_s is not None:
+                    info_bits.append(f"{age_s:g}~0 Ma")
+                src_parts.append(f"{sfm}（{'，'.join(info_bits)}）" if info_bits else sfm)
+            ctx_line = (
+                f"当前井烃源岩：{'、'.join(src_parts)}。"
+                "填写「现今深度 (m)」可自动匹配所属层位并精准定位取样点（留空则按层位中点计算）。"
+            )
+        else:
+            max_age = max(self._formation_ages.values(), default=50.0)
+            ctx_line = f"填写「现今深度 (m)」可自动匹配所属层位（留空按层位中点）；年龄填 0 ~ {max_age:g} Ma 正数，古压力默认填总孔隙压力 Pp（MPa）。"
+
+        notice = QLabel(
+            f"{ctx_line}\n"
+            "• 「仅标定对比」：仅在图件中叠加实测散点与残差，不改变正演曲线；\n"
+            "• 「构造排烃泄压」：严格单向泄压（仅计算压力 > 实测值时触发排烃；抬升剥蚀期自动保持孔隙度）。"
+        )
+        notice.setWordWrap(True)
+        notice.setStyleSheet(
+            "background: #EDF5FA; border: 1px solid #C8DFEE; border-radius: 4px; padding: 7px 10px; color: #1E425E; line-height: 1.45;"
+        )
+        root.addWidget(notice)
+
+        # Compact action bar + advanced columns toggle
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.add_btn = QPushButton("新增一行")
+        self.sample_btn = QPushButton("填入示例")
+        self.sample_btn.setToolTip("按当前井烃源岩与年龄范围自动填入 2 条示范数据（1 条标定 + 1 条构造排烃），可直接修改数字")
+        self.del_btn = QPushButton("删除选中行")
+        self.import_btn = QPushButton("导入 Excel/CSV…")
+        self.import_btn.setToolTip("支持最简 3~4 列（层位、年龄、古压力、备注）或完整导出的 9 列表格")
+        self.template_btn = QPushButton("下载模板…")
+        self.export_btn = QPushButton("导出表格…")
+        for b in (self.add_btn, self.sample_btn, self.del_btn, self.import_btn, self.template_btn, self.export_btn):
+            bar.addWidget(b)
+        bar.addStretch()
+        self.advanced_check = QCheckBox("显示高级列")
+        self.advanced_check.setToolTip("展开：压力类型(Pp/ΔP/PC)、持续排烃结束年龄(时间窗)、油气排出策略、排烃后孔隙假设")
+        bar.addWidget(self.advanced_check)
+        root.addLayout(bar)
+
+        # Table with explicit generous widths & taller rows so combos never clip
+        self.table = QTableWidget(0, len(self._CORE_HEADERS))
+        self.table.setHorizontalHeaderLabels(list(self._CORE_HEADERS))
+        hdr = self.table.horizontalHeader()
+        hdr.setFixedHeight(34)
+        hdr.setMinimumSectionSize(82)
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        fm = hdr.fontMetrics()
+        for col_idx in range(len(self._CORE_HEADERS) - 1):
+            hdr.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Interactive)
+            min_w = fm.horizontalAdvance(self._CORE_HEADERS[col_idx]) + 34
+            self.table.setColumnWidth(col_idx, max(self._COL_WIDTHS[col_idx], min_w))
+        hdr.setSectionResizeMode(len(self._CORE_HEADERS) - 1, QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.verticalHeader().setMinimumSectionSize(34)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        root.addWidget(self.table, 1)
+
+        # Live status + footer
+        footer = QHBoxLayout()
+        self.summary_label = QLabel("")
+        self.summary_label.setStyleSheet("color: #475569; font-size: 12px;")
+        footer.addWidget(self.summary_label, 1)
+        self.ok_btn = QPushButton("保存并关闭")
+        self.ok_btn.setProperty("role", "primary")
+        self.cancel_btn = QPushButton("取消")
+        footer.addWidget(self.ok_btn)
+        footer.addWidget(self.cancel_btn)
+        root.addLayout(footer)
+
+        self.add_btn.clicked.connect(lambda: self._append_row())
+        self.sample_btn.clicked.connect(self.fill_sample_rows)
+        self.del_btn.clicked.connect(self._delete_selected)
+        self.import_btn.clicked.connect(self._import_rows)
+        self.template_btn.clicked.connect(self._export_template)
+        self.export_btn.clicked.connect(self._export_rows)
+        self.advanced_check.toggled.connect(self._apply_advanced_visibility)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        self.ok_btn.clicked.connect(self._on_accept)
+        self.cancel_btn.clicked.connect(self.reject)
+
+        has_non_default_adv = False
+        for raw in points or []:
+            try:
+                pt = PaleoPressurePoint.from_dict(raw)
+                self._append_row(pt)
+                if (
+                    pt.value_kind != "pp"
+                    or pt.end_age_ma is not None
+                    or pt.phase_strategy != "gas_first"
+                    or pt.porosity_mode != "auto"
+                ):
+                    has_non_default_adv = True
+            except Exception:
+                continue
+
+        self.advanced_check.setChecked(has_non_default_adv)
+        self._apply_advanced_visibility(has_non_default_adv, resize_window=False)
+        self._update_summary_label()
+        self.screen_guard = WindowBoundsGuard(self)
+
+    @staticmethod
+    def _make_combo(choices: tuple[tuple[str, str, str], ...], current_key: str) -> QComboBox:
+        cb = QComboBox()
+        cb.setMinimumHeight(24)
+        for idx, (key, label, tip) in enumerate(choices):
+            cb.addItem(label, key)
+            cb.setItemData(idx, tip, Qt.ItemDataRole.ToolTipRole)
+        pos = cb.findData(current_key)
+        cb.setCurrentIndex(max(0, pos))
+        cb.setToolTip(cb.itemData(cb.currentIndex(), Qt.ItemDataRole.ToolTipRole) or "")
+        cb.currentIndexChanged.connect(
+            lambda i, box=cb: box.setToolTip(box.itemData(i, Qt.ItemDataRole.ToolTipRole) or "")
+        )
+        return cb
+
+    def _apply_advanced_visibility(self, show_adv: bool, *, resize_window: bool = True) -> None:
+        for col in self._ADV_COLS:
+            self.table.setColumnHidden(col, not show_adv)
+        val_header = self.table.horizontalHeaderItem(3)
+        if val_header is not None:
+            val_header.setText("古压力数值" if show_adv else "古压力 (MPa)")
+        if resize_window:
+            target_w = 1320 if show_adv else 980
+            self.resize(max(self.width(), target_w) if show_adv else min(self.width(), target_w), self.height())
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        """Auto-select matching formation when user enters a present-day TVD depth in column 1."""
+        if item.column() != 1 or not self._formation_depths:
+            return
+        txt = item.text().strip()
+        if not txt:
+            return
+        try:
+            z_val = float(txt)
+        except ValueError:
+            return
+        for fm_n, (z0, z1) in self._formation_depths.items():
+            if z0 - 1e-6 <= z_val <= z1 + 1e-6:
+                fm_cb = self.table.cellWidget(item.row(), 0)
+                if isinstance(fm_cb, QComboBox):
+                    idx = fm_cb.findText(fm_n)
+                    if idx >= 0:
+                        fm_cb.setCurrentIndex(idx)
+                return
+
+    def _sync_row_role_state(self, row: int) -> None:
+        role_cb = self.table.cellWidget(row, 4)
+        is_tec = isinstance(role_cb, QComboBox) and role_cb.currentData() == "tectonic_expulsion"
+        # End age (col 6), phase strategy (col 7), porosity mode (col 8) only apply to tectonic expulsion
+        end_item = self.table.item(row, 6)
+        if end_item is not None:
+            flags = end_item.flags()
+            if is_tec:
+                end_item.setFlags(flags | Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsEnabled)
+                end_item.setForeground(QColor("#1E293B"))
+            else:
+                end_item.setFlags((flags & ~Qt.ItemFlag.ItemIsEditable) | Qt.ItemFlag.ItemIsEnabled)
+                end_item.setForeground(QColor("#94A3B8"))
+        for col in (7, 8):
+            w = self.table.cellWidget(row, col)
+            if isinstance(w, QComboBox):
+                w.setEnabled(is_tec)
+        self._update_summary_label()
+
+    def _update_summary_label(self) -> None:
+        total = self.table.rowCount()
+        if total == 0:
+            self.summary_label.setText("当前尚未录入数据；点击「新增一行」或「填入示例」即可开始。")
+            return
+        tec = 0
+        for r in range(total):
+            w = self.table.cellWidget(r, 4)
+            if isinstance(w, QComboBox) and w.currentData() == "tectonic_expulsion":
+                tec += 1
+        cal = total - tec
+        self.summary_label.setText(f"当前共 {total} 条（标定对比 {cal} 条 · 构造排烃泄压 {tec} 条）")
+
+    def _append_row(self, pt: PaleoPressurePoint | None = None) -> None:
+        self.table.blockSignals(True)
+        try:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+
+            fm_cb = QComboBox()
+            fm_cb.setEditable(True)
+            fm_cb.setMinimumHeight(24)
+            for fm in self._formations:
+                fm_cb.addItem(fm)
+            target_fm = pt.formation if (pt is not None and pt.formation) else self._default_fm
+            idx = fm_cb.findText(target_fm)
+            if idx >= 0:
+                fm_cb.setCurrentIndex(idx)
+            else:
+                fm_cb.setEditText(target_fm)
+            self.table.setCellWidget(row, 0, fm_cb)
+
+            depth_txt = "" if (pt is None or pt.depth_m is None) else f"{pt.depth_m:g}"
+            default_age = min(15.0, round(self._formation_ages.get(target_fm, 30.0) * 0.4, 1))
+            age_txt = f"{pt.age_ma:g}" if pt is not None else f"{default_age:g}"
+            val_txt = f"{pt.value:g}" if pt is not None else "45"
+            end_txt = "" if (pt is None or pt.end_age_ma is None) else f"{pt.end_age_ma:g}"
+            note_txt = pt.note if pt is not None else ""
+
+            for col, text in ((1, depth_txt), (2, age_txt), (3, val_txt), (6, end_txt), (9, note_txt)):
+                it = QTableWidgetItem(text)
+                if col in (1, 2, 3, 6):
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if col == 1:
+                    it.setToolTip("填写样品的现今垂深 TVD (m) 将自动匹配所属层位；留空则按该层位中点计算")
+                self.table.setItem(row, col, it)
+
+            role_cb = self._make_combo(self._SHORT_ROLE_CHOICES, pt.role if pt else "calibration")
+            kind_cb = self._make_combo(self._SHORT_KIND_CHOICES, pt.value_kind if pt else "pp")
+            phase_cb = self._make_combo(self._SHORT_PHASE_CHOICES, pt.phase_strategy if pt else "gas_first")
+            pmode_cb = self._make_combo(self._SHORT_POROSITY_CHOICES, pt.porosity_mode if pt else "auto")
+
+            self.table.setCellWidget(row, 4, role_cb)
+            self.table.setCellWidget(row, 5, kind_cb)
+            self.table.setCellWidget(row, 7, phase_cb)
+            self.table.setCellWidget(row, 8, pmode_cb)
+
+            role_cb.currentIndexChanged.connect(lambda _i=0, cb=role_cb: self._on_role_combo_changed(cb))
+        finally:
+            self.table.blockSignals(False)
+        self._sync_row_role_state(row)
+
+    def _on_role_combo_changed(self, combo: QComboBox) -> None:
+        for r in range(self.table.rowCount()):
+            if self.table.cellWidget(r, 4) is combo:
+                self._sync_row_role_state(r)
+                return
+
+    def fill_sample_rows(self) -> None:
+        """Populate 2 well-tailored example rows so users immediately see the expected format."""
+        fm = self._default_fm
+        max_age = self._formation_ages.get(fm, 40.0)
+        a_early = round(max(min(max_age * 0.45, max_age - 2.0), 2.0), 1)
+        a_late = round(max(min(max_age * 0.15, a_early - 1.5), 1.0), 1)
+        dep_rng = self._formation_depths.get(fm)
+        sample_z = round(0.5 * (dep_rng[0] + dep_rng[1]), 1) if dep_rng is not None else None
+        samples = [
+            PaleoPressurePoint(
+                formation=fm,
+                depth_m=sample_z,
+                age_ma=a_early,
+                value=45.0,
+                value_kind="pp",
+                role="tectonic_expulsion",
+                note="示例：方解石脉1期（构造泄压）",
+            ),
+            PaleoPressurePoint(
+                formation=fm,
+                depth_m=None,
+                age_ma=a_late,
+                value=48.0,
+                value_kind="pp",
+                role="calibration",
+                note="示例：方解石脉2期（仅标定对比）",
+            ),
+        ]
+        for pt in samples:
+            self._append_row(pt)
+
+    def _delete_selected(self) -> None:
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.table.removeRow(r)
+        self._update_summary_label()
+
+    def _import_rows(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入古压力与构造排烃约束点", "", "表格文件 (*.xlsx *.csv *.txt);;所有文件 (*)"
+        )
+        if not path:
+            return
+        try:
+            raw_rows = import_table_rows_from_file(path)
+            added = 0
+            for r in raw_rows:
+                if len(r) < 3:
+                    continue
+                try:
+                    age_v = float(r[1])
+                except ValueError:
+                    continue  # header row
+
+                fm_v = r[0].strip() or self._default_fm
+                # Detect simple 3~5 col format: (formation, age, value[, role_or_note[, note]])
+                # vs full 9 col format: (formation, age, end_age, value, value_kind, role, phase, porosity, note)
+                if len(r) >= 6 and r[4].strip().lower() in ("pp", "dp", "pc"):
+                    end_v = float(r[2]) if r[2].strip() else None
+                    val_v = float(r[3])
+                    v_kind = r[4]
+                    role_v = r[5]
+                    phase_v = r[6] if len(r) > 6 else "gas_first"
+                    pmode_v = r[7] if len(r) > 7 else "auto"
+                    note_v = r[8] if len(r) > 8 else ""
+                else:
+                    val_v = float(r[2])
+                    end_v = None
+                    v_kind = "pp"
+                    role_v = "calibration"
+                    phase_v = "gas_first"
+                    pmode_v = "auto"
+                    note_v = ""
+                    if len(r) >= 4 and r[3].strip():
+                        c3 = r[3].strip().lower()
+                        if c3 in ("tectonic_expulsion", "构造排烃", "构造排烃泄压", "泄压", "yes", "true", "1"):
+                            role_v = "tectonic_expulsion"
+                            note_v = r[4].strip() if len(r) > 4 else ""
+                        elif c3 in ("calibration", "仅标定对比", "标定", "no", "false", "0"):
+                            role_v = "calibration"
+                            note_v = r[4].strip() if len(r) > 4 else ""
+                        else:
+                            note_v = r[3].strip()
+
+                pt = PaleoPressurePoint.from_dict({
+                    "formation": fm_v,
+                    "age_ma": age_v,
+                    "end_age_ma": end_v,
+                    "value": val_v,
+                    "value_kind": v_kind,
+                    "role": role_v,
+                    "phase_strategy": phase_v,
+                    "porosity_mode": pmode_v,
+                    "note": note_v,
+                })
+                self._append_row(pt)
+                added += 1
+            QMessageBox.information(self, "导入完成", f"已导入 {added} 条古压力/构造排烃记录。")
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+
+    def _export_template(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存古压力导入模板", "古压力与构造排烃模板.xlsx", "Excel (*.xlsx);;CSV (*.csv)"
+        )
+        if not path:
+            return
+        try:
+            fm = self._default_fm
+            dep_rng = self._formation_depths.get(fm)
+            z_sample = f"{round(0.5 * (dep_rng[0] + dep_rng[1]), 1):g}" if dep_rng is not None else ""
+            export_table_rows_to_file(
+                path,
+                ["层位", "现今深度(m,可留空)", "年龄(Ma)", "古压力Pp(MPa)", "用途(仅标定对比/构造排烃泄压)", "备注"],
+                [
+                    [fm, z_sample, "15.0", "45.0", "构造排烃泄压", "方解石脉1期（可修改）"],
+                    [fm, "", "5.0", "48.0", "仅标定对比", "方解石脉2期（可修改）"],
+                ],
+            )
+            QMessageBox.information(self, "模板已导出", f"模板已保存到：\n{path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "导出模板失败", str(exc))
+
+    def _export_rows(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出古压力与构造排烃约束点", "paleo_pressure_points.xlsx", "Excel (*.xlsx);;CSV (*.csv)"
+        )
+        if not path:
+            return
+        try:
+            pts = self.collect_points()
+            rows = [
+                [
+                    p["formation"],
+                    "" if p.get("depth_m") is None else str(p["depth_m"]),
+                    str(p["age_ma"]),
+                    "" if p["end_age_ma"] is None else str(p["end_age_ma"]),
+                    str(p["value"]),
+                    p["value_kind"],
+                    p["role"],
+                    p["phase_strategy"],
+                    p["porosity_mode"],
+                    p["note"],
+                ]
+                for p in pts
+            ]
+            export_table_rows_to_file(
+                path,
+                ["formation", "depth_m", "age_ma", "end_age_ma", "value", "value_kind", "role", "phase_strategy", "porosity_mode", "note"],
+                rows,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+
+    def collect_points(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for r in range(self.table.rowCount()):
+            fm_cb = self.table.cellWidget(r, 0)
+            fm = fm_cb.currentText().strip() if isinstance(fm_cb, QComboBox) else ""
+            dep_it = self.table.item(r, 1)
+            age_it = self.table.item(r, 2)
+            val_it = self.table.item(r, 3)
+            end_it = self.table.item(r, 6)
+            note_it = self.table.item(r, 9)
+            dep_s = dep_it.text().strip() if dep_it is not None else ""
+            age_s = age_it.text().strip() if age_it is not None else ""
+            val_s = val_it.text().strip() if val_it is not None else ""
+            end_s = end_it.text().strip() if end_it is not None else ""
+            if not fm and not dep_s and not age_s and not val_s:
+                continue
+            try:
+                depth_val = float(dep_s) if dep_s else None
+                age_val = float(age_s)
+                val_num = float(val_s)
+                end_val = float(end_s) if end_s else None
+            except ValueError as exc:
+                raise ValueError(f"第 {r + 1} 行深度、年龄或古压力数值格式无效。") from exc
+            if depth_val is not None and depth_val < 0.0:
+                raise ValueError(f"第 {r + 1} 行现今深度不能为负数。")
+            if not fm and depth_val is not None and self._formation_depths:
+                for fm_n, (z0, z1) in self._formation_depths.items():
+                    if z0 - 1e-6 <= depth_val <= z1 + 1e-6:
+                        fm = fm_n
+                        break
+            if not fm:
+                raise ValueError(f"第 {r + 1} 行缺少目标层位（或现今深度未命中任何层位）。")
+            if age_val < 0.0:
+                raise ValueError(f"第 {r + 1} 行年龄不能为负数。")
+            if val_num < 0.0:
+                raise ValueError(f"第 {r + 1} 行古压力数值不能为负数。")
+
+            role_cb = self.table.cellWidget(r, 4)
+            kind_cb = self.table.cellWidget(r, 5)
+            phase_cb = self.table.cellWidget(r, 7)
+            pmode_cb = self.table.cellWidget(r, 8)
+
+            role_val = role_cb.currentData() if isinstance(role_cb, QComboBox) else "calibration"
+            pt = PaleoPressurePoint.from_dict({
+                "formation": fm,
+                "depth_m": depth_val,
+                "age_ma": age_val,
+                "end_age_ma": end_val if role_val == "tectonic_expulsion" else None,
+                "value": val_num,
+                "value_kind": kind_cb.currentData() if isinstance(kind_cb, QComboBox) else "pp",
+                "role": role_val,
+                "phase_strategy": phase_cb.currentData() if isinstance(phase_cb, QComboBox) else "gas_first",
+                "porosity_mode": pmode_cb.currentData() if isinstance(pmode_cb, QComboBox) else "auto",
+                "note": note_it.text().strip() if note_it is not None else "",
+            })
+            out.append(pt.to_dict())
+        return out
+
+    def _on_accept(self) -> None:
+        try:
+            self.collect_points()
+        except Exception as exc:
+            QMessageBox.warning(self, "古压力约束点校验未通过", str(exc))
+            return
+        self.accept()

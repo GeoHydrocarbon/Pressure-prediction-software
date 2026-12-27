@@ -7,7 +7,7 @@ import numpy as np
 from PySide6.QtCore import QObject,QEvent,QTimer,QProcess,QProcessEnvironment,Qt,QSize
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,
     QScrollArea,QSplitter,QToolButton,QMenu,QCheckBox,QPushButton,QComboBox,QTabWidget,
-    QPlainTextEdit,QDialog,QDialogButtonBox,QMessageBox)
+    QPlainTextEdit,QDialog,QDialogButtonBox,QMessageBox,QHeaderView)
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg,NavigationToolbar2QT
 
@@ -33,11 +33,11 @@ class LiveResultPane(QWidget):
         self.compact_plot_controls();self.viewer.plot_box.setMinimumHeight(180);self.viewer.plot_box.installEventFilter(self)
         cross=QWidget();box=QVBoxLayout(cross);row=QHBoxLayout();row.addWidget(QLabel('实测与模型'))
         self.cross_property=QComboBox();self.cross_property.addItems(['Vp','Vs','密度']);self.cross_property.currentIndexChanged.connect(self.draw_cross);row.addWidget(self.cross_property)
-        cross_style_btn=QPushButton('字体/样式…');cross_style_btn.clicked.connect(self.edit_cross_style);row.addWidget(cross_style_btn)
-        cross_copy_btn=QPushButton('复制图片');cross_copy_btn.setToolTip('复制交会图到剪贴板（≥300 DPI）');cross_copy_btn.clicked.connect(self.copy_cross_to_clipboard);row.addWidget(cross_copy_btn)
         row.addStretch();box.addLayout(row)
-        self.canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.cross_toolbar=NavigationToolbar2QT(self.canvas,self);box.addWidget(self.cross_toolbar);box.addWidget(self.canvas,1);self.tabs.addTab(cross,'交会图')
-        from .plot_settings import install_hover_cursor, register_plot_style_target
+        from .plot_settings import UnifiedPlotToolbar, install_hover_cursor, register_plot_style_target
+        self.canvas=FigureCanvasQTAgg(Figure(layout='constrained'))
+        self.cross_toolbar=UnifiedPlotToolbar(self.canvas,self,on_style=self.edit_cross_style,on_copy=self.copy_cross_to_clipboard)
+        box.addWidget(self.cross_toolbar);box.addWidget(self.canvas,1);self.tabs.addTab(cross,'交会图')
         install_hover_cursor(self.canvas)
         register_plot_style_target(self, '_apply_cross_style_inplace')
         self.assumptions=QPlainTextEdit();self.assumptions.setReadOnly(True);self.tabs.addTab(self.assumptions,'本次输入与假设')
@@ -127,6 +127,10 @@ class LiveResultPane(QWidget):
         p=result['preview'];sampled=p['sampled_rows']<p['total_rows']
         self.status.setText(f"实时正演 · {p['sampled_rows']} / {p['total_rows']} 个样点"+('（抽样预览）' if sampled else '')+' · 尚未保存；完整成果请点击“计算并保存成果”。')
         self.status.setStyleSheet('color: #28648a;')
+        unit_warnings=[w for w in result.get('warnings',[]) if str(w).startswith('单位检查：')]
+        if unit_warnings:
+            self.status.setText('⚠ '+'\n⚠ '.join(unit_warnings))
+            self.status.setStyleSheet('color: #b45309; font-weight: 600;')
         stats=[]
         base_m=(self.baseline or {}).get('metrics',{})
         for key,value in result['metrics']['all'].items():
@@ -277,6 +281,8 @@ class LiveWorkbench(QObject):
         for row,key in enumerate(FIELDS):p.mapping.setRowHidden(row,key not in ('phi','vp','vs','rho') and not self.more.isChecked());p.mapping.item(row,0).setText(labels[key]);p.mapping.setRowHeight(row,38)
         p.mapping.setMinimumHeight(340 if self.more.isChecked() else 190);p.mapping.setMaximumHeight(340 if self.more.isChecked() else 190)
         p.mapping.setHorizontalHeaderLabels(['输入 / 参考','曲线来源','常数','单位'])
+        hdr=p.mapping.horizontalHeader();hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive);hdr.setStretchLastSection(True)
+        for col,width in enumerate((84,116,64,92)):p.mapping.setColumnWidth(col,width)
 
     def run_title(self,*_):self.panel.run.setText('运行标定并保存成果' if self.panel.cal_mode.currentData()!='none' else '计算并保存成果')
 

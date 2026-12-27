@@ -1,4 +1,5 @@
 """Shared layout and appearance primitives. Contains no data or task logic."""
+import weakref
 from PySide6.QtCore import Qt,Signal,QEvent,QObject,QTimer
 from shiboken6 import isValid
 from .plot_frame import ResizablePlot
@@ -127,70 +128,202 @@ class PageScroll(QScrollArea):
 
 
 class WindowBoundsGuard(QObject):
-    """Keep the decorated window within the current screen's usable work area."""
+    """Keep the decorated window within the current screen's usable work area.
+
+    PySide6/Shiboken teardown & QScreen safety:
+    - Never connects ``window.destroyed`` (which triggers ``Slot 'WindowBoundsGuard::' not found``
+      or C++ DynamicSlot aborts on ``WA_DeleteOnClose`` in PySide6/Python 3.13).
+    - Never calls ``window.screen()`` or ``window.windowHandle()`` and never connects per-dialog
+      closures to ``QScreen.availableGeometryChanged`` / ``QWindow.screenChanged``. In PySide6 6.9.2,
+      ``QWidget.screen()`` re-parents the singleton ``QScreen`` Shiboken wrapper onto each transient
+      ``QDialog``, so deleting or GC'ing any modal dialog invalidates the global ``QScreen`` wrapper
+      and leaves dangling ``GlobalReceiverV2`` connections on ``QScreen``. Instead, we query
+      ``QApplication.screenAt(...)`` / ``QApplication.primaryScreen()`` (which keep ``parent=None``)
+      and rely on Qt's native ``Show`` / ``ScreenChangeInternal`` events.
+    - Holds only a ``weakref`` to ``window`` so ``dialog <-> screen_guard`` never forms a Python
+      reference cycle that would trigger synchronous C++ ``~QDialog()`` destruction inside cyclic GC.
+    - Class-level defaults guarantee ``eventFilter`` never raises AttributeError even if
+      Shiboken clears ``__dict__`` during C++ teardown.
+    """
+    _detached = True
+    pending = False
+    adjusting = False
+    connected = False
+    screen = None
+    _window_ref = None
+    available_rect = None
+    _timer = None
+
     def __init__(self,window):
-        super().__init__(window);self.window=window;self.available_rect=None;self.connected=False
-        self.pending=False;self.adjusting=False;self.screen=None;self._detached=False
+        super().__init__(window)
+        self._detached=False
+        self._window_ref=weakref.ref(window)
+        self.available_rect=None
+        self.connected=False
+        self.pending=False
+        self.adjusting=False
+        self.screen=None
+
+        guard_ref=weakref.ref(self)
+
+        def _on_timer():
+            guard=guard_ref()
+            if guard is not None and isValid(guard) and not guard._detached:
+                guard.fit()
+
+        timer=QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(0)
+        timer.timeout.connect(_on_timer)
+        self._timer=timer
+
         window.installEventFilter(self)
-        window.destroyed.connect(self.detach)
+
+    @property
+    def window(self):
+        ref=self._window_ref
+        return ref() if ref is not None else None
+
+    @window.setter
+    def window(self,value):
+        self._window_ref=weakref.ref(value) if value is not None else None
+
+    @staticmethod
+    def _safe_screen_for_window(window):
+        """Fetch QScreen without calling QWidget.screen() (avoids PySide6 QScreen re-parenting bug)."""
+        try:
+            app=QApplication.instance()
+            if app is None:return None
+            scr=None
+            try:
+                center=window.frameGeometry().center()
+                scr=QApplication.screenAt(center)
+            except RuntimeError:
+                scr=None
+            if scr is None or not isValid(scr):
+                scr=QApplication.primaryScreen()
+            if scr is not None and isValid(scr):
+                return scr
+        except RuntimeError:
+            return None
+        return None
 
     def detach(self,*_):
         if self._detached:return
         self._detached=True;self.pending=False
-        if self.screen is not None:
-            try:self.screen.availableGeometryChanged.disconnect(self.schedule)
-            except (RuntimeError,TypeError):pass
-            self.screen=None
+        timer=self._timer
+        if timer is not None and isValid(timer):
+            try:timer.stop()
+            except RuntimeError:pass
         window=self.window
-        if window is not None and isValid(window):
-            handle=window.windowHandle()
-            if handle is not None and self.connected:
-                try:handle.screenChanged.disconnect(self.schedule)
-                except (RuntimeError,TypeError):pass
+        if window is not None and isValid(window) and isValid(self):
             try:window.removeEventFilter(self)
             except RuntimeError:pass
+        self._window_ref=None
+        self.screen=None
         self.connected=False
 
     def schedule(self,*_):
         if self._detached or not isValid(self):return
         if not self.pending and not self.adjusting:
-            self.pending=True;QTimer.singleShot(0,self.fit)
+            self.pending=True
+            timer=self._timer
+            if timer is not None and isValid(timer):
+                timer.start()
 
     def eventFilter(self,watched,event):
-        if self._detached:return False
-        if event.type() in (QEvent.Type.Show,QEvent.Type.Resize,QEvent.Type.Move,QEvent.Type.LayoutRequest,QEvent.Type.ScreenChangeInternal):self.schedule()
+        if self._detached or not isValid(self):return False
+        etype=event.type()
+        if etype==QEvent.Type.DeferredDelete:
+            self.detach()
+            return False
+        if etype in (QEvent.Type.Hide,QEvent.Type.Close):
+            self.pending=False
+            timer=self._timer
+            if timer is not None and isValid(timer):
+                try:timer.stop()
+                except RuntimeError:pass
+            return False
+        # Only ensure initial show / screen changes keep the window reasonably sized & reachable;
+        # never fight user drags (Move) so windows can freely move partially off-screen or across monitors.
+        if etype in (QEvent.Type.Show,QEvent.Type.ScreenChangeInternal):self.schedule()
         return False
 
     def fit(self):
         self.pending=False
         if self._detached or not isValid(self):return
         window=self.window
-        if not isValid(window) or not window.isVisible() or self.adjusting:return
-        handle=window.windowHandle()
-        if handle is not None and not self.connected:
-            handle.screenChanged.connect(self.schedule);self.connected=True
-        screen=window.screen() or QApplication.primaryScreen()
-        if screen is None:return
-        if self.screen is not screen:
-            if self.screen is not None:
-                try:self.screen.availableGeometryChanged.disconnect(self.schedule)
-                except (RuntimeError,TypeError):pass
-            self.screen=screen;screen.availableGeometryChanged.connect(self.schedule)
-        available=self.available_rect() if self.available_rect is not None else screen.availableGeometry()
+        if window is None or not isValid(window) or not window.isVisible() or self.adjusting:return
+        if self.available_rect is not None:
+            available=self.available_rect()
+        else:
+            screen=self._safe_screen_for_window(window)
+            if screen is None:return
+            try:
+                available=screen.availableGeometry()
+            except RuntimeError:
+                return
         if available.width()<1 or available.height()<1:return
         frame=window.frameGeometry();client=window.geometry()
         extra_width=max(0,frame.width()-client.width());extra_height=max(0,frame.height()-client.height())
         maximum_width=max(1,available.width()-extra_width-16);maximum_height=max(1,available.height()-extra_height-16)
         self.adjusting=True
         try:
-            window.setMaximumSize(maximum_width,maximum_height)
             if window.isMaximized() or window.isFullScreen():return
-            window.resize(min(window.width(),maximum_width),min(window.height(),maximum_height))
+            if window.width()>maximum_width or window.height()>maximum_height:
+                window.resize(min(window.width(),maximum_width),min(window.height(),maximum_height))
             frame=window.frameGeometry()
-            x=max(available.left()+8,min(frame.left(),available.right()-frame.width()+1-8))
-            y=max(available.top()+8,min(frame.top(),available.bottom()-frame.height()+1-8))
+            # Only nudge back on Show if the title bar is completely stranded outside the screen;
+            # partial off-screen placement is allowed.
+            min_visible_x=min(80,max(24,frame.width()//4))
+            min_visible_y=36
+            x,y=frame.left(),frame.top()
+            if frame.right()<available.left()+min_visible_x:
+                x=available.left()+8
+            elif frame.left()>available.right()-min_visible_x:
+                x=available.right()-min_visible_x
+            if frame.top()<available.top():
+                y=available.top()+8
+            elif frame.top()>available.bottom()-min_visible_y:
+                y=available.bottom()-min_visible_y
             if (x,y)!=(frame.left(),frame.top()):window.move(x,y)
         finally:self.adjusting=False
+
+
+def cleanup_dialog(dialog):
+    """Deterministically detach guards, Matplotlib toolbars/canvases, and schedule deleteLater().
+
+    Prevents transient modal QDialogs from accumulating as cyclic garbage and being destroyed
+    synchronously inside Python's cyclic GC during unrelated Qt C++ callbacks.
+    """
+    if dialog is None or not isValid(dialog):
+        return
+    for attr in ('screen_guard', 'guard'):
+        guard=getattr(dialog, attr, None)
+        if guard is not None and hasattr(guard, 'detach'):
+            try:guard.detach()
+            except Exception:pass
+    toolbar=getattr(dialog, 'toolbar', None)
+    if toolbar is not None:
+        try:
+            from .plot_settings import reset_toolbar_dialogs
+            reset_toolbar_dialogs(toolbar)
+        except Exception:
+            pass
+    canvas=getattr(dialog, 'canvas', None)
+    if canvas is not None:
+        cursor=getattr(canvas, '_hover_cursor', None)
+        if cursor is not None and hasattr(cursor, 'detach'):
+            try:cursor.detach()
+            except Exception:pass
+        fig=getattr(canvas, 'figure', None)
+        if fig is not None:
+            try:fig.clear()
+            except Exception:pass
+    try:
+        dialog.deleteLater()
+    except RuntimeError:
+        pass
 
 
 def bound_plot_dialog(dialog):

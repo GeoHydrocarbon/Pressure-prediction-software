@@ -36,14 +36,18 @@ class ProjectCatalog(QWidget):
         self.hlist.addItems([a.get('display_name',a['path']) for a in self.horizons])
 
     def add_asset(self,kind):
+        from .ui_style import cleanup_dialog
         path,_=QFileDialog.getOpenFileName(self,'选择井数据','','表格 (*.csv *.xlsx *.txt)')
         if not path:return
         try:
             dialog=AssetDialog(self,path,kind)
-            if dialog.exec()==QDialog.DialogCode.Accepted:
-                from .well_spatial import read_asset
-                asset=dialog.config();_,frame=read_asset(asset);asset['wells']=frame.well.dropna().unique().tolist()
-                self.assets.append(asset);self.refresh()
+            try:
+                if dialog.exec()==QDialog.DialogCode.Accepted:
+                    from .well_spatial import read_asset
+                    asset=dialog.config();_,frame=read_asset(asset);asset['wells']=frame.well.dropna().unique().tolist()
+                    self.assets.append(asset);self.refresh()
+            finally:
+                cleanup_dialog(dialog)
         except Exception as exc:QMessageBox.warning(self,'读取失败',str(exc))
 
     def remove(self):
@@ -51,24 +55,32 @@ class ProjectCatalog(QWidget):
         if i>=0:self.owner.shell.remove_reference(dict(asset=i,path=self.assets[i]['path']))
 
     def edit_asset(self,*_):
+        from .ui_style import cleanup_dialog
         i=self.list.currentRow()
         if i<0:return
         asset=self.assets[i]
         try:
             dialog=AssetDialog(self,str(self.owner.project.resolve(asset['path'])),asset['kind'],forced_well=asset.get('well_name',''),initial=asset)
-            if dialog.exec()==QDialog.DialogCode.Accepted:
-                from .well_spatial import read_asset
-                updated=dialog.config();updated['excluded_wells']=asset.get('excluded_wells',[])
-                _,frame=read_asset(updated);updated['wells']=frame.well.dropna().unique().tolist()
-                self.assets[i]=updated;self.refresh()
+            try:
+                if dialog.exec()==QDialog.DialogCode.Accepted:
+                    from .well_spatial import read_asset
+                    updated=dialog.config();updated['excluded_wells']=asset.get('excluded_wells',[])
+                    _,frame=read_asset(updated);updated['wells']=frame.well.dropna().unique().tolist()
+                    self.assets[i]=updated;self.refresh()
+            finally:
+                cleanup_dialog(dialog)
         except Exception as exc:QMessageBox.warning(self,'读取失败',str(exc))
 
     def add_horizon(self):
         from .horizon_dialog import HorizonImportDialog
+        from .ui_style import cleanup_dialog
         dialog=HorizonImportDialog(self,self.owner.seismic_convention.currentText())
-        if dialog.exec()==QDialog.DialogCode.Accepted:
-            self.horizons.append(dialog.config());self.refresh()
-            if self.owner.slices.mode.currentIndex()==3:self.owner.slices.ensure_project_horizons()
+        try:
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                self.horizons.append(dialog.config());self.refresh()
+                if self.owner.slices.mode.currentIndex()==3:self.owner.slices.ensure_project_horizons()
+        finally:
+            cleanup_dialog(dialog)
 
     def remove_horizon(self):
         i=self.hlist.currentRow()

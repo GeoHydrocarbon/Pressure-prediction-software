@@ -16,7 +16,8 @@ def prediction_defaults(project):
            "measurement_file": "",
            "measurement_columns": {"well": "井", "Depth": "Depth", "Pp": "Pp"},
            "measurement_units": {"Depth": "m", "Pp": "MPa"},
-           "independence_confirmed": False, "max_gap_m": 0.0}
+           "independence_confirmed": False, "max_gap_m": 0.0,
+           "fluid_density": 1.03, "gravity": 9.8}
     for key, value in project.settings.get("well_prediction", {}).items():
         if key not in ("depth_reference", "measurements_depth_confirmed"): cfg[key] = deepcopy(value)
     return cfg

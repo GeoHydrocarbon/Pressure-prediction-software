@@ -129,15 +129,16 @@ class LithologyProps:
         )
 
 
-# Standard BasinMod 1D end-member matrix properties (20 C thermal conductivity aligned with BasinMod defaults)
+# Standard BasinMod 1D end-member matrix properties (aligned with BasinMod 1D defaults:
+# phi0, exponential compaction k, matrix density, 20 C thermal conductivity, and volumetric heat capacity / rho_m)
 BASINMOD_LITHOLOGIES: dict[str, LithologyProps] = {
     "Sandstone": LithologyProps(
         name="Sandstone",
         phi0=0.45,
         compaction_k=0.27,
-        rho_matrix=2650.0,
+        rho_matrix=2640.0,
         k_matrix_20=4.4,
-        heat_capacity=850.0,
+        heat_capacity=1061.0,   # 2800 kJ/(m^3*C) / 2640 kg/m^3
         radiogenic_heat=0.8e-6,
         log10_k_ref=-13.5,
         phi_ref=0.25,
@@ -147,11 +148,11 @@ BASINMOD_LITHOLOGIES: dict[str, LithologyProps] = {
     ),
     "Siltstone": LithologyProps(
         name="Siltstone",
-        phi0=0.50,
-        compaction_k=0.39,
-        rho_matrix=2680.0,
+        phi0=0.55,
+        compaction_k=0.41,
+        rho_matrix=2640.0,
         k_matrix_20=2.0,
-        heat_capacity=860.0,
+        heat_capacity=1004.0,   # 2650 kJ/(m^3*C) / 2640 kg/m^3
         radiogenic_heat=1.3e-6,
         log10_k_ref=-17.5,
         phi_ref=0.20,
@@ -163,9 +164,9 @@ BASINMOD_LITHOLOGIES: dict[str, LithologyProps] = {
         name="Shale",
         phi0=0.60,
         compaction_k=0.51,
-        rho_matrix=2680.0,
+        rho_matrix=2600.0,
         k_matrix_20=1.5,
-        heat_capacity=900.0,
+        heat_capacity=808.0,    # 2100 kJ/(m^3*C) / 2600 kg/m^3
         radiogenic_heat=2.0e-6,
         log10_k_ref=-20.3,
         phi_ref=0.15,
@@ -175,11 +176,11 @@ BASINMOD_LITHOLOGIES: dict[str, LithologyProps] = {
     ),
     "Limestone": LithologyProps(
         name="Limestone",
-        phi0=0.45,
-        compaction_k=0.50,
-        rho_matrix=2710.0,
+        phi0=0.60,
+        compaction_k=0.22,
+        rho_matrix=2720.0,
         k_matrix_20=2.9,
-        heat_capacity=840.0,
+        heat_capacity=956.0,    # 2600 kJ/(m^3*C) / 2720 kg/m^3
         radiogenic_heat=0.5e-6,
         log10_k_ref=-18.5,
         phi_ref=0.15,
@@ -189,11 +190,11 @@ BASINMOD_LITHOLOGIES: dict[str, LithologyProps] = {
     ),
     "Dolomite": LithologyProps(
         name="Dolomite",
-        phi0=0.35,
-        compaction_k=0.45,
+        phi0=0.60,
+        compaction_k=0.22,
         rho_matrix=2850.0,
         k_matrix_20=4.8,
-        heat_capacity=870.0,
+        heat_capacity=912.0,    # 2600 kJ/(m^3*C) / 2850 kg/m^3
         radiogenic_heat=0.4e-6,
         log10_k_ref=-18.0,
         phi_ref=0.15,
@@ -203,11 +204,11 @@ BASINMOD_LITHOLOGIES: dict[str, LithologyProps] = {
     ),
     "Evaporite": LithologyProps(
         name="Evaporite",
-        phi0=0.05,
-        compaction_k=0.10,
-        rho_matrix=2200.0,
+        phi0=0.0,
+        compaction_k=0.0,
+        rho_matrix=2150.0,
         k_matrix_20=5.4,
-        heat_capacity=850.0,
+        heat_capacity=814.0,    # 1750 kJ/(m^3*C) / 2150 kg/m^3
         radiogenic_heat=0.1e-6,
         log10_k_ref=-21.5,
         phi_ref=0.02,
@@ -231,11 +232,11 @@ BASINMOD_LITHOLOGIES: dict[str, LithologyProps] = {
     ),
     "Igneous": LithologyProps(
         name="Igneous",
-        phi0=0.05,
-        compaction_k=0.10,
-        rho_matrix=2750.0,
+        phi0=0.0,
+        compaction_k=0.0,
+        rho_matrix=2650.0,
         k_matrix_20=2.9,
-        heat_capacity=820.0,
+        heat_capacity=943.0,    # 2500 kJ/(m^3*C) / 2650 kg/m^3
         radiogenic_heat=2.5e-6,
         log10_k_ref=-20.0,
         phi_ref=0.02,

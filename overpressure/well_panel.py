@@ -50,7 +50,10 @@ class WellPredictionPanel(QWidget):
             button.clicked.connect(lambda _, measured=measured: self.detect_columns(measured)); fields_form.addRow(button)
             advanced.addWidget(group)
         gap_form = QFormLayout(); self.gap = QDoubleSpinBox(); self.gap.setRange(0, 100000); self.gap.setDecimals(3); self.gap.setSpecialValueText("自动：5 倍中位采样间隔")
-        gap_form.addRow("插值最大深度间隔（m）", self.gap); advanced.addLayout(gap_form)
+        gap_form.addRow("插值最大深度间隔（m）", self.gap)
+        self.fluid_density = QDoubleSpinBox(); self.fluid_density.setRange(0.8, 1.5); self.fluid_density.setDecimals(3); self.fluid_density.setSingleStep(0.01); self.fluid_density.setValue(1.03); self.fluid_density.setSuffix(" g/cm³")
+        self.fluid_density.setToolTip("用于由预测孔隙压力换算静水压力 P_h = ρ_w · g · Z / 1000 及压力系数 PC = Pp_pred / P_h（默认 1.03 g/cm³）")
+        gap_form.addRow("压力系数换算水密度", self.fluid_density); advanced.addLayout(gap_form)
         note = QLabel("只在同井相邻有效预测点之间插值，不外推、不跨无效点或大间断。自动阈值不等于地质标定；采样很稀疏时建议手动设置。两类数据先按各自源单位转为 m / MPa。")
         note.setWordWrap(True); advanced.addWidget(note)
         layout.addWidget(self.advanced); self.advanced.hide(); toggle.toggled.connect(self.advanced.setVisible)
@@ -60,7 +63,11 @@ class WellPredictionPanel(QWidget):
         self.library_gap=QDoubleSpinBox();self.library_gap.setRange(0,100000);self.library_gap.setDecimals(3);self.library_gap.setSpecialValueText('自动')
         self.library_gap.setMaximumWidth(220)
         self.library_gap.valueChanged.connect(self.gap.setValue);self.gap.valueChanged.connect(self.library_gap.setValue)
-        library_form=QFormLayout();library_form.addRow('最大匹配间隔（m）',self.library_gap);library_layout.addLayout(library_form)
+        self.library_fluid_density=QDoubleSpinBox();self.library_fluid_density.setRange(0.8,1.5);self.library_fluid_density.setDecimals(3);self.library_fluid_density.setSingleStep(0.01);self.library_fluid_density.setValue(1.03);self.library_fluid_density.setSuffix(' g/cm³')
+        self.library_fluid_density.setMaximumWidth(220)
+        self.library_fluid_density.setToolTip('用于由预测孔隙压力换算静水压力 P_h = ρ_w · g · Z / 1000 及压力系数 PC = Pp_pred / P_h（默认 1.03 g/cm³）')
+        self.library_fluid_density.valueChanged.connect(self.fluid_density.setValue);self.fluid_density.valueChanged.connect(self.library_fluid_density.setValue)
+        library_form=QFormLayout();library_form.addRow('最大匹配间隔（m）',self.library_gap);library_form.addRow('压力系数换算水密度',self.library_fluid_density);library_layout.addLayout(library_form)
         self.library_gap.setToolTip('0 为自动：使用 5 倍中位深度采样间隔。仅匹配同井相邻有效预测点，不外推、不跨无效区或过大间隔。')
         note=QLabel('自动值为 5 倍中位采样间隔；测点匹配不外推、不跨无效区。');note.setObjectName('hint');note.setWordWrap(True);library_layout.addWidget(note)
         self.log_files.changed.connect(lambda:self.independent.setChecked(False));self.point_files.changed.connect(lambda:self.independent.setChecked(False))
@@ -74,6 +81,7 @@ class WellPredictionPanel(QWidget):
         self.log_files.set_files(cfg.get('well_imports',cfg.get('well_files',[])),cfg.get('well_files'),active=True)
         self.point_files.set_files(cfg.get('measurement_imports',cfg.get('measurement_files',[])),cfg.get('measurement_files'),active=True)
         self.independent.setChecked(cfg["independence_confirmed"]); self.gap.setValue(cfg["max_gap_m"])
+        self.fluid_density.setValue(float(cfg.get("fluid_density", 1.03)))
         for edits, values in ((self.columns, cfg["columns"]), (self.point_columns, cfg["measurement_columns"])):
             for field, edit in edits.items(): edit.setText(values[field])
         for edits, values in ((self.units, cfg["units"]), (self.point_units, cfg["measurement_units"])):
@@ -84,7 +92,8 @@ class WellPredictionPanel(QWidget):
                 "columns": {key: edit.text().strip() for key, edit in self.columns.items()}, "units": {key: edit.currentText() for key, edit in self.units.items()},
                 "measurement_columns": {key: edit.text().strip() for key, edit in self.point_columns.items()},
                 "measurement_units": {key: edit.currentText() for key, edit in self.point_units.items()},
-                "independence_confirmed": self.independent.isChecked(), "max_gap_m": self.gap.value()}
+                "independence_confirmed": self.independent.isChecked(), "max_gap_m": self.gap.value(),
+                "fluid_density": self.fluid_density.value()}
         cfg.update(well_files=self.log_files.files(),well_imports=self.log_files.all_files())
         cfg.update(measurement_files=self.point_files.files(),measurement_imports=self.point_files.all_files())
         if hasattr(self.owner,'library') and self.owner.library.active:

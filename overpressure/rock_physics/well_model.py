@@ -247,6 +247,49 @@ def align(depth, values, target, interpolate=False, max_gap=1.):
     return result
 
 
+UNIT_WARNING_PREFIX='单位检查：'
+
+
+def unit_sanity_warnings(data, bindings):
+    """Flag curve units that are physically implausible after conversion.
+
+    Only curve-bound inputs are checked (typed constants are validated elsewhere).
+    Values in ``data`` are already converted to fraction / m/s / g/cc.
+    """
+    messages=[]
+    def median(key):
+        if key not in data:return None
+        values=pd.to_numeric(data[key],errors='coerce').to_numpy(dtype=float)
+        values=values[np.isfinite(values)]
+        return float(np.median(values)) if len(values)>=3 else None
+    for key,label in (('phi','孔隙度'),('sw','含水饱和度')):
+        b=bindings.get(key) or {}
+        if not b.get('curve'):continue
+        m=median(key)
+        if m is None:continue
+        if m>1.0:
+            messages.append(f"{UNIT_WARNING_PREFIX}{label}曲线「{b['curve']}」换算后中位数为 {m:.3g}（应在 0～1 之间），曲线可能是百分数，请把单位改为 %。")
+        elif b.get('unit')=='%' and 0<m<0.005:
+            messages.append(f"{UNIT_WARNING_PREFIX}{label}曲线「{b['curve']}」换算后中位数仅 {m:.2g}，曲线可能本来就是小数，请把单位改为 fraction。")
+    for key,label,low,high in (('vp','纵波',1000.,9000.),('vs','横波',250.,5500.)):
+        b=bindings.get(key) or {}
+        if not b.get('curve'):continue
+        m=median(key)
+        if m is None:continue
+        if m<low:
+            messages.append(f"{UNIT_WARNING_PREFIX}{label}曲线「{b['curve']}」换算后速度中位数仅 {m:.0f} m/s：若该曲线是声波时差请选 us/ft 或 us/m，若是速度请选 m/s 或 km/s。")
+        elif m>high:
+            messages.append(f"{UNIT_WARNING_PREFIX}{label}曲线「{b['curve']}」换算后速度中位数达 {m:.0f} m/s，请核对单位（m/s 与 km/s 是否选反）。")
+    b=bindings.get('rho') or {}
+    if b.get('curve'):
+        m=median('rho')
+        if m is not None and m>10:
+            messages.append(f"{UNIT_WARNING_PREFIX}密度曲线「{b['curve']}」换算后中位数为 {m:.3g} g/cm³，曲线可能是 kg/m³，请修改单位。")
+        elif m is not None and 0<m<0.5:
+            messages.append(f"{UNIT_WARNING_PREFIX}密度曲线「{b['curve']}」换算后中位数仅 {m:.3g} g/cm³，曲线可能是 g/cm³，却选了 kg/m³。")
+    return messages
+
+
 def prepare_data(scheme, well):
     from ..data import read_table,sha256_file
     from ..config import unit_factor
@@ -280,6 +323,7 @@ def prepare_data(scheme, well):
         else:values=np.full(len(z),np.nan if binding.get('constant') is None else float(binding['constant']))
         return convert(values,key,binding['unit'])
     for key in FIELDS:data[key]=binding_values(s['bindings'][key],key)
+    warnings.extend(unit_sanity_warnings(data,s['bindings']))
     fractions=np.column_stack([binding_values(m,'mineral') for m in s['minerals']])
     negative=np.isfinite(fractions)&(fractions<0)
     if s['clip_negative'] and negative.any():

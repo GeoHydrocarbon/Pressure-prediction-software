@@ -205,8 +205,12 @@ class CurveViewer(QWidget):
     def plot_settings(self):
         if not self.datasets:return
         from .curve_settings import CurveSettingsDialog
+        from .ui_style import cleanup_dialog
         dialog=CurveSettingsDialog(self,self.setting_rows())
-        if dialog.exec()==QDialog.DialogCode.Accepted:self.apply_plot_settings(dialog.values())
+        try:
+            if dialog.exec()==QDialog.DialogCode.Accepted:self.apply_plot_settings(dialog.values())
+        finally:
+            cleanup_dialog(dialog)
     def apply_plot_settings(self,rows):
         order=sorted({int(row['track']) for row in rows})
         self.assignments={row['name']:order.index(int(row['track']))+1 for row in rows}

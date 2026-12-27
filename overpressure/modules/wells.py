@@ -38,6 +38,24 @@ def read_well_input(path, columns, units, measured=False, features=FEATURES, exp
     return frame
 
 
+def _attach_pressure_coefficient(frame: pd.DataFrame, *, fluid_density: float = 1.03, gravity: float = 9.8) -> None:
+    """Compute hydrostatic pressure P_h (MPa) and pressure_coefficient = Pp_pred / P_h in-place."""
+    rho_w = float(fluid_density)
+    g_val = float(gravity)
+    if not np.isfinite(rho_w) or rho_w <= 0:
+        raise ValueError("压力系数换算地层水密度必须大于 0")
+    if not np.isfinite(g_val) or g_val <= 0:
+        raise ValueError("重力加速度必须大于 0")
+    z = pd.to_numeric(frame["Depth"], errors="coerce").to_numpy(dtype=float)
+    pp = pd.to_numeric(frame["Pp_pred"], errors="coerce").to_numpy(dtype=float)
+    ph = np.where(np.isfinite(z) & (z >= 0), rho_w * g_val * z / 1000.0, np.nan)
+    pc = np.full(len(frame), np.nan, dtype=float)
+    valid = np.isfinite(pp) & np.isfinite(ph) & (ph > 0.0)
+    np.divide(pp, ph, out=pc, where=valid)
+    frame["P_h"] = ph
+    frame["pressure_coefficient"] = pc
+
+
 def predict_new_wells(project, bundle_path, cancel_file=None):
     def check_cancel():
         if cancel_file and Path(cancel_file).exists(): raise Cancelled("用户取消井预测与验证")
@@ -66,6 +84,9 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
     frame["Pp_pred"] = bundle.predict(frame[list(features)].to_numpy())
     check_cancel()
     frame.loc[~frame.prediction_valid, "Pp_pred"] = np.nan
+    fluid_density = float(cfg.get("fluid_density", 1.03))
+    gravity = float(cfg.get("gravity", 9.8))
+    _attach_pressure_coefficient(frame, fluid_density=fluid_density, gravity=gravity)
     low, high = (np.asarray(bundle.metadata["preprocessing"][key]) for key in ("minimum", "maximum"))
     x = frame[list(features)].to_numpy()
     frame["outside_training_range"] = ((x < low) | (x > high)).any(axis=1) & frame.prediction_valid
@@ -100,6 +121,7 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
     notes = {"workflow": "sparse_well_validation", "status": "running", "model": str(bundle.folder),"features":list(features),"feature_units":bundle.feature_units, "source_sha256": frame.attrs['source_sha256'],'sources':frame.attrs['sources'],
              "measurement_source_sha256": points.attrs.get('source_sha256') if measurement_path else None,
              "reference_source": "separate_measurements" if measurement_path else "embedded_labels", "settings": cfg,
+             "fluid_density": fluid_density, "gravity": gravity,
              "well_roles": roles, "wells": report, "mape_definition": MAPE_RULE,
              "matching_rule": "exact or linear between immediate valid neighbors; no extrapolation; automatic gap = 5 * median positive depth step",
              "point_status_counts": matched.match_status.value_counts().to_dict(), "prediction_rows": len(frame),
@@ -108,11 +130,26 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
     save_json(out / "metrics.json", notes)
     well_dir=out/'per_well';well_dir.mkdir()
     files=[]
+    per_well_files=[]
     for number,(name,group) in enumerate(frame.groupby('well',sort=False),1):
         check_cancel();stem=f'{number:03d}_'+(re.sub(r'[^\w.-]+','_',str(name)).strip('.')[:100] or 'well')
-        group.to_csv(well_dir/(stem+'_predictions.csv'),index=False,encoding='utf-8-sig')
+        pred_file=well_dir/(stem+'_predictions.csv')
+        group.to_csv(pred_file,index=False,encoding='utf-8-sig')
         matched.loc[matched.well==name].to_csv(well_dir/(stem+'_measurements.csv'),index=False,encoding='utf-8-sig')
+        valid_z=pd.to_numeric(group['Depth'],errors='coerce').dropna()
         files.append(dict(well=str(name),predictions='per_well/'+stem+'_predictions.csv',measurements='per_well/'+stem+'_measurements.csv',rows=len(group),valid_points=int(group.prediction_valid.sum())))
+        per_well_files.append(dict(
+            well=str(name),
+            path='per_well/'+stem+'_predictions.csv',
+            sha256=sha256_file(pred_file),
+            rows=int(len(group)),
+            valid_points=int(group.prediction_valid.sum()),
+            depth_min=float(valid_z.min()) if len(valid_z) else 0.0,
+            depth_max=float(valid_z.max()) if len(valid_z) else 0.0,
+            has_pressure_coefficient=bool(np.isfinite(group['pressure_coefficient']).any()),
+            evaluation_role=str(roles.get(str(name),'')),
+        ))
+    notes['per_well_files']=per_well_files
     pd.DataFrame(files).to_csv(out/'well_files.csv',index=False,encoding='utf-8-sig')
     save_json(out / "evaluation_notes.json", {"dataset": "measured_pressure_points", "mape_definition": MAPE_RULE,
               "matching_rule": notes["matching_rule"], "well_roles": roles,
@@ -156,6 +193,10 @@ def predict_wells(project: Project, bundle_path, *, blind_only=False):
     frame["Pp_pred"] = bundle.predict(frame[list(features)].to_numpy())
     if blind_only and any(not (g.supervised_valid & np.isfinite(g.Pp_pred)).any() for _, g in frame.groupby("well")):
         raise ValueError("至少一口盲井没有有效标签与预测配对，无法评价")
+    pred_cfg = project.settings.get("well_prediction", {})
+    fluid_density = float(pred_cfg.get("fluid_density", 1.03))
+    gravity = float(pred_cfg.get("gravity", 9.8))
+    _attach_pressure_coefficient(frame, fluid_density=fluid_density, gravity=gravity)
     low = np.asarray(bundle.metadata["preprocessing"]["minimum"])
     high = np.asarray(bundle.metadata["preprocessing"]["maximum"])
     x = frame[list(features)].to_numpy()
@@ -164,7 +205,27 @@ def predict_wells(project: Project, bundle_path, *, blind_only=False):
     out = project.resolve(project.settings["output_dir"]) / "well_predictions" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     out.mkdir(parents=True)
     frame.to_csv(out / "predictions.csv", index=False, encoding="utf-8-sig")
-    save_json(out / "metrics.json", {"model": str(bundle.folder), "source_sha256": audit.report["source_sha256"], "blind_only": blind_only, "wells": report})
+    well_dir = out / "per_well"
+    well_dir.mkdir()
+    per_well_files = []
+    for number, (name, group) in enumerate(frame.groupby("well", sort=False), 1):
+        stem = f"{number:03d}_" + (re.sub(r"[^\w.-]+", "_", str(name)).strip(".")[:100] or "well")
+        pred_file = well_dir / (stem + "_predictions.csv")
+        group.to_csv(pred_file, index=False, encoding="utf-8-sig")
+        valid_z = pd.to_numeric(group["Depth"], errors="coerce").dropna()
+        valid_pts = int(group["prediction_valid"].sum()) if "prediction_valid" in group else int(np.isfinite(group["Pp_pred"]).sum())
+        per_well_files.append(dict(
+            well=str(name),
+            path="per_well/" + stem + "_predictions.csv",
+            sha256=sha256_file(pred_file),
+            rows=int(len(group)),
+            valid_points=valid_pts,
+            depth_min=float(valid_z.min()) if len(valid_z) else 0.0,
+            depth_max=float(valid_z.max()) if len(valid_z) else 0.0,
+            has_pressure_coefficient=bool(np.isfinite(group["pressure_coefficient"]).any()),
+            evaluation_role="excluded_blind_well" if blind_only else "",
+        ))
+    save_json(out / "metrics.json", {"status": "completed", "model": str(bundle.folder), "fluid_density": fluid_density, "gravity": gravity, "source_sha256": audit.report["source_sha256"], "blind_only": blind_only, "wells": report, "per_well_files": per_well_files})
     evaluation_table(frame).to_csv(out / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
     from ..charts import pressure_figure, scatter_figure, save_figure
     save_figure(scatter_figure(frame, source_label="Independent blind-well evaluation" if blind_only else "Well prediction · supplied reference labels"), out / "prediction_vs_reference.png")

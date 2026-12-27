@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Mapping
+from typing import Any, Mapping
 import numpy as np
 from scipy.linalg import solve_banded
 
@@ -17,6 +17,7 @@ from .lithology import (
     compute_permeability,
     water_viscosity,
 )
+from .guo_overpressure import GuoOverpressureParams, GuoOverpressureTracker, PaleoPressurePoint
 from .kinetics import (
     BURNHAM_1989_TYPE_II,
     KINETIC_PRESETS,
@@ -83,7 +84,7 @@ class BasinModelConfig:
     calibrate_present_thickness: bool = True  # Calibrate solid thickness so 0 Ma matches present thickness
     apply_water_k_temp_corr: bool | None = None  # Deming & Chapman water k(T); None follows apply_sekiguchi_temp_corr
     thickness_calib_tol_m: float = 0.15
-    thickness_calib_max_iter: int = 3
+    thickness_calib_max_iter: int = 5
     thermal_picard_iters: int = 3
     fluid_constants: FluidRockConstants = field(default_factory=FluidRockConstants)
     kinetic_presets: dict[str, KineticPreset] | None = None
@@ -93,29 +94,17 @@ class BasinModelConfig:
     gradient_values_c_per_100m: np.ndarray | None = None
     rifting_episodes: list[dict[str, float]] | None = None  # McKenzie rifting episodes for 'rifting'
     enable_oil_cracking: bool = True        # Secondary cracking of retained oil -> gas + coke at high T
+    guo_overpressure: GuoOverpressureParams = field(default_factory=GuoOverpressureParams)
+    paleo_pressure_points: list[PaleoPressurePoint] = field(default_factory=list)
 
 
-def compute_rifting_heat_flow_history(
+def _rifting_dimensionless_factor(
     ages_ma: np.ndarray,
-    rifting_episodes: list[dict[str, float]] | None,
-    default_base_hf_mw_m2: float = 45.0,
+    episodes: list[dict[str, float]],
 ) -> np.ndarray:
-    """McKenzie (1978) / Jarvis-McKenzie 1D lithospheric stretching basal heat flow model (mW/m^2).
-
-    Each episode dict supports:
-        rift_start_ma: Rift onset age (Ma)
-        rift_end_ma: Rift end age (Ma, <= rift_start_ma)
-        beta: Lithospheric stretching factor (>= 1.0)
-        base_hf_mw_m2: Equilibrium background basal heat flow q0 (mW/m^2)
-        litho_thickness_km: Initial lithosphere thickness (km, default 125.0 -> tau ~ 62.8 Ma)
-    """
+    """Compute dimensionless McKenzie (1978) rifting heat-flow factor F(t) = q(t) / q0."""
     ages = np.asarray(ages_ma, dtype=float)
-    episodes = [ep for ep in (rifting_episodes or []) if isinstance(ep, dict)]
-    if not episodes:
-        return np.full_like(ages, float(default_base_hf_mw_m2), dtype=float)
-
-    q0_base = float(episodes[0].get("base_hf_mw_m2", default_base_hf_mw_m2))
-    q_total = np.full_like(ages, q0_base, dtype=float)
+    factor = np.ones_like(ages, dtype=float)
     kappa_m2_s = 8.0e-7  # standard lithospheric thermal diffusivity
 
     for ep in episodes:
@@ -124,34 +113,98 @@ def compute_rifting_heat_flow_history(
         if t_end > t_start:
             t_start, t_end = t_end, t_start
         beta = max(float(ep.get("beta", 1.5)), 1.0)
-        q0 = max(float(ep.get("base_hf_mw_m2", q0_base)), 5.0)
         a_km = max(float(ep.get("litho_thickness_km", 125.0)), 30.0)
-        # Thermal decay time constant tau = a^2 / (pi^2 * kappa) converted to Ma
         tau_ma = ((a_km * 1000.0) ** 2 / (np.pi ** 2 * kappa_m2_s)) / SEC_PER_MA
 
-        # Peak anomaly at rift end (McKenzie instant stretching peak q_peak = q0 * beta)
-        dq_peak = q0 * (beta - 1.0)
-        dq = np.zeros_like(ages, dtype=float)
+        df_peak = beta - 1.0
+        df = np.zeros_like(ages, dtype=float)
 
-        # Syn-rift ramp (t_end <= age <= t_start)
         dur = t_start - t_end
         if dur > 1e-6:
             syn_mask = (ages <= t_start) & (ages >= t_end)
             frac = np.clip((t_start - ages[syn_mask]) / dur, 0.0, 1.0)
-            dq[syn_mask] = dq_peak * frac
+            df[syn_mask] = df_peak * frac
 
-        # Post-rift McKenzie Fourier thermal decay (age < t_end)
         post_mask = ages < t_end
         if np.any(post_mask) and beta > 1.0 + 1e-6:
             dt_post = np.maximum(t_end - ages[post_mask], 0.0)
             series = np.zeros_like(dt_post, dtype=float)
             for n in range(1, 40):
                 series += (beta / (n * np.pi)) * np.sin(n * np.pi / beta) * np.exp(-(n * n) * dt_post / max(tau_ma, 1.0))
-            dq[post_mask] = np.clip(q0 * 2.0 * series, 0.0, dq_peak)
+            df[post_mask] = np.clip(2.0 * series, 0.0, df_peak)
 
-        q_total += dq
+        factor += df
 
-    return np.maximum(q_total, 5.0)
+    return np.maximum(factor, 1e-6)
+
+
+def compute_rifting_heat_flow_details(
+    ages_ma: np.ndarray,
+    rifting_episodes: list[dict[str, float]] | None,
+    default_base_hf_mw_m2: float = 45.0,
+    *,
+    present_hf_mw_m2: float | None = None,
+    anchor_to_present: bool = True,
+) -> tuple[np.ndarray, float, float, float]:
+    """Compute BasinMod-aligned McKenzie rifting heat flow history anchored to present-day 0 Ma heat flow.
+
+    Returns ``(q_history_mw_m2, q0_pre_rift_mw_m2, q_present_mw_m2, q_peak_mw_m2)``.
+    When ``anchor_to_present=True`` (BasinMod 1-D default), the user-specified present-day heat flow
+    ``q(0 Ma)`` is locked and the pre-rift equilibrium heat flow is back-calculated as
+    ``q0 = q(0 Ma) / F(0 Ma)``.
+    """
+    ages = np.asarray(ages_ma, dtype=float)
+    episodes = [ep for ep in (rifting_episodes or []) if isinstance(ep, dict)]
+    if not episodes:
+        q_val = max(float(present_hf_mw_m2 if present_hf_mw_m2 is not None else default_base_hf_mw_m2), 5.0)
+        arr = np.full_like(ages, q_val, dtype=float)
+        return arr, q_val, q_val, q_val
+
+    factor = _rifting_dimensionless_factor(ages, episodes)
+    f_now = float(_rifting_dimensionless_factor(np.array([0.0], dtype=float), episodes)[0])
+
+    if present_hf_mw_m2 is not None:
+        q_target_now = max(float(present_hf_mw_m2), 5.0)
+        q0 = q_target_now / f_now
+    elif anchor_to_present:
+        ep0 = episodes[0]
+        raw_now = ep0.get("present_hf_mw_m2", ep0.get("base_hf_mw_m2", default_base_hf_mw_m2))
+        q_target_now = max(float(raw_now), 5.0)
+        q0 = q_target_now / f_now
+    else:
+        ep0 = episodes[0]
+        q0 = max(float(ep0.get("base_hf_mw_m2", default_base_hf_mw_m2)), 5.0)
+        q_target_now = q0 * f_now
+
+    q_hist = np.maximum(q0 * factor, 5.0)
+    # Include rift-end ages when evaluating peak so peak readout is exact regardless of age sampling
+    key_ages = np.unique(np.concatenate([ages.ravel(), np.array([0.0]), np.array([float(ep.get("rift_end_ma", 0.0)) for ep in episodes])]))
+    q_peak = float(np.max(np.maximum(q0 * _rifting_dimensionless_factor(key_ages, episodes), 5.0)))
+    return q_hist, float(q0), float(q_target_now), q_peak
+
+
+def compute_rifting_heat_flow_history(
+    ages_ma: np.ndarray,
+    rifting_episodes: list[dict[str, float]] | None,
+    default_base_hf_mw_m2: float = 45.0,
+    *,
+    present_hf_mw_m2: float | None = None,
+    anchor_to_present: bool = True,
+) -> np.ndarray:
+    """McKenzie (1978) 1D lithospheric stretching basal heat flow model (mW/m^2).
+
+    Matches BasinMod 1-D Rifting Heat Flow: by default (``anchor_to_present=True``), anchors 0 Ma
+    heat flow to ``present_hf_mw_m2`` (or ``episodes[0]['present_hf_mw_m2']`` / ``base_hf_mw_m2``)
+    and automatically back-calculates the pre-rift equilibrium heat flow ``q0 = q(0) / F(0)``.
+    """
+    q_hist, _, _, _ = compute_rifting_heat_flow_details(
+        ages_ma,
+        rifting_episodes,
+        default_base_hf_mw_m2=default_base_hf_mw_m2,
+        present_hf_mw_m2=present_hf_mw_m2,
+        anchor_to_present=anchor_to_present,
+    )
+    return q_hist
 
 
 @dataclass
@@ -184,6 +237,12 @@ class HorizonTrace:
     gas_gen_rate_mg_g_toc_ma: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
     oil_expelled_mg_g_toc: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
     gas_expelled_mg_g_toc: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    overpressure_guo_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    pore_pressure_guo_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    pressure_coeff_guo: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    overpressure_guo_unconstrained_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    pore_pressure_guo_unconstrained_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    pressure_coeff_guo_unconstrained: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
 
 
 @dataclass
@@ -216,6 +275,21 @@ class BasinSimulationResult:
     present_pc: np.ndarray
     present_formation_idx: np.ndarray
     present_thickness_check: list[dict[str, float | str]]
+    # Guo Xiaowen analytical oil/gas generation overpressure outputs (backward-compatible defaults)
+    snapshot_op_guo_mpa: list[np.ndarray] = field(default_factory=list)
+    snapshot_pp_guo_mpa: list[np.ndarray] = field(default_factory=list)
+    snapshot_pc_guo: list[np.ndarray] = field(default_factory=list)
+    snapshot_op_guo_unconstrained_mpa: list[np.ndarray] = field(default_factory=list)
+    snapshot_pp_guo_unconstrained_mpa: list[np.ndarray] = field(default_factory=list)
+    snapshot_pc_guo_unconstrained: list[np.ndarray] = field(default_factory=list)
+    present_op_guo_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    present_pp_guo_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    present_pc_guo: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    present_op_guo_unconstrained_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    present_pp_guo_unconstrained_mpa: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    present_pc_guo_unconstrained: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=float))
+    paleo_pressure_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    guo_meta: dict[str, Any] = field(default_factory=dict)
 
 
 def _athy_solid_thickness(z_top: float, z_bot: float, phi0: float, k_per_km: float) -> float:
@@ -339,7 +413,7 @@ def _solve_pressure_step(
     n = len(dz)
     comp_coeff = (phi / np.maximum(1.0 - phi, 0.05)) * beta_stress
     s_comp = np.where(is_loading, comp_coeff, c.unload_compaction_ratio * comp_coeff)
-    s_total = phi * c.water_compressibility + s_comp
+    s_total = np.maximum(phi * c.water_compressibility + s_comp, 1e-14)
 
     dp_max = np.maximum(fracture_grad_ratio * sigma_v - p_hydro, 0.0)
     perm_eff = perm.copy()
@@ -501,10 +575,63 @@ def _run_forward_pass(
     fm_id_arr = np.zeros(0, dtype=int)
 
     sigma_eff_max = np.zeros(0, dtype=float)
+    sig_hydro_max = np.zeros(0, dtype=float)
     prev_sig_hydro = np.zeros(0, dtype=float)
     temp = np.zeros(0, dtype=float)
     dp_comp = np.zeros(0, dtype=float)
     dp_total = np.zeros(0, dtype=float)
+    fm_names_by_id = {idx: fm.name for idx, fm in enumerate(retained_formations)}
+    # Resolve formation top/base depths at 0 Ma so depth-specified paleo points map to exact sublayers
+    fm_depth_ranges_0ma: dict[str, tuple[float, float]] = {}
+    z_cursor_0 = 0.0
+    for fm in retained_formations:
+        top_0 = float(fm.top_depth_m) if fm.top_depth_m is not None else z_cursor_0
+        thick_0 = float(fm.present_thick_m or 0.0)
+        fm_depth_ranges_0ma[fm.name] = (top_0, top_0 + thick_0)
+        z_cursor_0 = top_0 + thick_0
+
+    resolved_paleo_points: list[PaleoPressurePoint] = []
+    event_rel_frac: dict[int, float] = {}
+    for ev_idx, pt in enumerate(config.paleo_pressure_points or []):
+        pt_copy = PaleoPressurePoint.from_dict(pt.to_dict())
+        if pt_copy.depth_m is not None:
+            matched_fm = ""
+            for fm_n, (z0, z1) in fm_depth_ranges_0ma.items():
+                if z0 - 1e-6 <= pt_copy.depth_m <= z1 + 1e-6:
+                    matched_fm = fm_n
+                    break
+            if not pt_copy.formation and matched_fm:
+                pt_copy.formation = matched_fm
+            if pt_copy.formation in fm_depth_ranges_0ma:
+                z0, z1 = fm_depth_ranges_0ma[pt_copy.formation]
+                event_rel_frac[ev_idx] = float(np.clip((pt_copy.depth_m - z0) / max(z1 - z0, 1e-6), 0.0, 1.0))
+        resolved_paleo_points.append(pt_copy)
+
+    has_tectonic_constraints = any(
+        pt.role == "tectonic_expulsion" for pt in resolved_paleo_points
+    )
+    guo_tracker = GuoOverpressureTracker(
+        0,
+        params=config.guo_overpressure,
+        paleo_points=resolved_paleo_points,
+        apply_tectonic_constraints=True,
+    )
+    guo_tracker_unconstrained = (
+        GuoOverpressureTracker(
+            0,
+            params=config.guo_overpressure,
+            paleo_points=[],
+            apply_tectonic_constraints=False,
+        )
+        if has_tectonic_constraints
+        else None
+    )
+    dp_guo_mpa = np.zeros(0, dtype=float)
+    pp_guo_mpa = np.zeros(0, dtype=float)
+    pc_guo = np.zeros(0, dtype=float)
+    dp_guo_unc_mpa = np.zeros(0, dtype=float)
+    pp_guo_unc_mpa = np.zeros(0, dtype=float)
+    pc_guo_unc = np.zeros(0, dtype=float)
 
     # Kinetic state arrays (index aligned with cells: row 0 = shallowest)
     easy_ro_rem = np.zeros((0, 20), dtype=float)
@@ -546,6 +673,12 @@ def _run_forward_pass(
     snap_op_total: list[np.ndarray] = []
     snap_pp: list[np.ndarray] = []
     snap_pc: list[np.ndarray] = []
+    snap_op_guo: list[np.ndarray] = []
+    snap_pp_guo: list[np.ndarray] = []
+    snap_pc_guo: list[np.ndarray] = []
+    snap_op_guo_unc: list[np.ndarray] = []
+    snap_pp_guo_unc: list[np.ndarray] = []
+    snap_pc_guo_unc: list[np.ndarray] = []
 
     fm_traces_raw = {
         fm.name: {
@@ -559,6 +692,8 @@ def _run_forward_pass(
                 "oil_expelled_mg_g_toc", "gas_expelled_mg_g_toc",
                 "overpressure_comp_mpa", "overpressure_total_mpa",
                 "pore_pressure_mpa", "hydrostatic_mpa", "lithostatic_mpa", "pressure_coeff",
+                "overpressure_guo_mpa", "pore_pressure_guo_mpa", "pressure_coeff_guo",
+                "overpressure_guo_unconstrained_mpa", "pore_pressure_guo_unconstrained_mpa", "pressure_coeff_guo_unconstrained",
             )
         }
         for fm in retained_formations
@@ -590,6 +725,12 @@ def _run_forward_pass(
             snap_op_total.append(np.zeros(0))
             snap_pp.append(np.zeros(0))
             snap_pc.append(np.zeros(0))
+            snap_op_guo.append(np.zeros(0))
+            snap_pp_guo.append(np.zeros(0))
+            snap_pc_guo.append(np.zeros(0))
+            snap_op_guo_unc.append(np.zeros(0))
+            snap_pp_guo_unc.append(np.zeros(0))
+            snap_pc_guo_unc.append(np.zeros(0))
             continue
 
         t_prev = ages[step_idx - 1]
@@ -625,7 +766,7 @@ def _run_forward_pass(
             def prepend_cell(dh_s: float, cell_fm_id: int) -> None:
                 nonlocal h_solid, phi, phi0, beta_stress, rho_m, cp_m, k_m20, rad_m
                 nonlocal log10_k_ref, phi_ref, perm_slope, k_min, k_max, toc_arr, hi_arr, fm_id_arr
-                nonlocal sigma_eff_max, prev_sig_hydro, temp, dp_comp, dp_total
+                nonlocal sigma_eff_max, sig_hydro_max, prev_sig_hydro, temp, dp_comp, dp_total
                 nonlocal easy_ro_rem, kerogen_rem, kerogen_prev_tr
                 nonlocal kerogen_prev_oil_tr, kerogen_prev_gas_tr, oil_crack_rem, oil_crack_prev_tr, cum_cracked_oil, cum_sec_gas
                 nonlocal latest_tr, latest_gen, latest_gen_rate, latest_expel
@@ -662,10 +803,14 @@ def _run_forward_pass(
                 fm_id_arr = np.insert(fm_id_arr, 0, cell_fm_id)
 
                 sigma_eff_max = np.insert(sigma_eff_max, 0, 0.0)
+                sig_hydro_max = np.insert(sig_hydro_max, 0, 0.0)
                 prev_sig_hydro = np.insert(prev_sig_hydro, 0, 0.0)
                 temp = np.insert(temp, 0, t_surf)
                 dp_comp = np.insert(dp_comp, 0, 0.0)
                 dp_total = np.insert(dp_total, 0, 0.0)
+                guo_tracker.prepend_deposited(1)
+                if guo_tracker_unconstrained is not None:
+                    guo_tracker_unconstrained.prepend_deposited(1)
 
                 easy_ro_rem = np.vstack([np.ones((1, 20), dtype=float), easy_ro_rem])
                 kerogen_rem = np.vstack([np.ones((1, len(active_preset.e_kcal)), dtype=float), kerogen_rem])
@@ -714,10 +859,14 @@ def _run_forward_pass(
                     hi_arr = hi_arr[1:]
                     fm_id_arr = fm_id_arr[1:]
                     sigma_eff_max = sigma_eff_max[1:]
+                    sig_hydro_max = sig_hydro_max[1:]
                     prev_sig_hydro = prev_sig_hydro[1:]
                     temp = temp[1:]
                     dp_comp = dp_comp[1:]
                     dp_total = dp_total[1:]
+                    guo_tracker.drop_top_cell()
+                    if guo_tracker_unconstrained is not None:
+                        guo_tracker_unconstrained.drop_top_cell()
                     easy_ro_rem = easy_ro_rem[1:, :]
                     kerogen_rem = kerogen_rem[1:, :]
                     kerogen_prev_tr = kerogen_prev_tr[1:]
@@ -752,6 +901,12 @@ def _run_forward_pass(
             snap_op_total.append(np.zeros(0))
             snap_pp.append(np.zeros(0))
             snap_pc.append(np.zeros(0))
+            snap_op_guo.append(np.zeros(0))
+            snap_pp_guo.append(np.zeros(0))
+            snap_pc_guo.append(np.zeros(0))
+            snap_op_guo_unc.append(np.zeros(0))
+            snap_pp_guo_unc.append(np.zeros(0))
+            snap_pc_guo_unc.append(np.zeros(0))
             continue
 
         # 2. Geometry & overburden / hydrostatic stresses
@@ -789,11 +944,12 @@ def _run_forward_pass(
         else:
             q_eff = q_basal
             if t_mode == "rifting":
+                q_present_fallback = float(get_hf_w_m2(0.0)) * 1000.0
                 q_eff = float(
                     compute_rifting_heat_flow_history(
                         np.array([t_curr], dtype=float),
                         config.rifting_episodes,
-                        default_base_hf_mw_m2=q_basal * 1000.0,
+                        default_base_hf_mw_m2=q_present_fallback,
                     )[0]
                 ) * 1e-3
             temp, k_bulk_curr = _solve_thermal_step(
@@ -906,7 +1062,9 @@ def _run_forward_pass(
         active_dp = dp_total if config.couple_compaction_overpressure else np.zeros(n_cells, dtype=float)
         sig_eff_new = np.maximum(sig_hydro - active_dp, 0.0)
         sigma_eff_max = np.maximum(sigma_eff_max, sig_eff_new)
-        phi = np.clip(phi0 * np.exp(-beta_stress * sigma_eff_max), 0.01, 0.90)
+        sig_hydro_max = np.maximum(sig_hydro_max, sig_hydro)
+        phi = np.where(phi0 > 1e-6, np.clip(phi0 * np.exp(-beta_stress * sigma_eff_max), 0.01, 0.90), 0.0)
+        phi_nc = np.where(phi0 > 1e-6, np.clip(phi0 * np.exp(-beta_stress * sig_hydro_max), 0.01, 0.90), 0.0)
 
         # Recompute updated geometry after compaction step for clean snapshot recording
         dz = h_solid / np.maximum(1.0 - phi, 0.05)
@@ -917,6 +1075,82 @@ def _run_forward_pass(
         rho_bulk = (1.0 - phi) * rho_m + phi * consts.rho_water_ref
         d_ob = rho_bulk * consts.gravity * dz
         sigma_v_curr = np.cumsum(d_ob) - 0.5 * d_ob
+
+        # 7. Guo Xiaowen analytical oil/gas hydrocarbon-generation overpressure evaluation
+        mid_cell_by_fm: dict[str, int] = {}
+        inds_by_fm: dict[str, np.ndarray] = {}
+        for f_idx, fm in enumerate(retained_formations):
+            inds_fm = np.where(fm_id_arr == f_idx)[0]
+            if len(inds_fm) > 0:
+                inds_by_fm[fm.name] = inds_fm
+                mid_cell_by_fm[fm.name] = int(inds_fm[len(inds_fm) // 2])
+
+        event_diag_cell: dict[int, int] = {}
+        for ev_idx, pt in enumerate(resolved_paleo_points):
+            inds_fm = inds_by_fm.get(pt.formation)
+            if inds_fm is None or len(inds_fm) == 0:
+                continue
+            if ev_idx in event_rel_frac:
+                k_pos = int(round(event_rel_frac[ev_idx] * (len(inds_fm) - 1)))
+                event_diag_cell[ev_idx] = int(inds_fm[np.clip(k_pos, 0, len(inds_fm) - 1)])
+            else:
+                event_diag_cell[ev_idx] = int(inds_fm[len(inds_fm) // 2])
+
+        guo_out = guo_tracker.step(
+            z_mid_m=z_mid,
+            phi_nc=phi_nc,
+            rho_matrix_kg_m3=rho_m,
+            p_hydro_mpa=p_hydro_curr * 1e-6,
+            temp_c=temp,
+            ro=ro_curr,
+            toc_wt_pct=toc_arr,
+            hi_mg_g=hi_arr,
+            tr=latest_tr,
+            oil_gen_mg_g_toc=latest_oil_gen,
+            gas_gen_mg_g_toc=latest_gas_gen,
+            sec_gas_mg_g_toc=latest_sec_gas,
+            kinetic_name=active_preset.name,
+            oil_fraction=active_preset.oil_fraction,
+            t_prev_ma=float(t_prev),
+            t_curr_ma=float(t_curr),
+            fm_id_arr=fm_id_arr,
+            fm_names_by_id=fm_names_by_id,
+            mid_cell_by_fm=mid_cell_by_fm,
+            event_diag_cell=event_diag_cell,
+        )
+        dp_guo_mpa = guo_out["dp_mpa"]
+        pp_guo_mpa = guo_out["pp_mpa"]
+        pc_guo = guo_out["pc"]
+
+        if guo_tracker_unconstrained is not None:
+            guo_unc_out = guo_tracker_unconstrained.step(
+                z_mid_m=z_mid,
+                phi_nc=phi_nc,
+                rho_matrix_kg_m3=rho_m,
+                p_hydro_mpa=p_hydro_curr * 1e-6,
+                temp_c=temp,
+                ro=ro_curr,
+                toc_wt_pct=toc_arr,
+                hi_mg_g=hi_arr,
+                tr=latest_tr,
+                oil_gen_mg_g_toc=latest_oil_gen,
+                gas_gen_mg_g_toc=latest_gas_gen,
+                sec_gas_mg_g_toc=latest_sec_gas,
+                kinetic_name=active_preset.name,
+                oil_fraction=active_preset.oil_fraction,
+                t_prev_ma=float(t_prev),
+                t_curr_ma=float(t_curr),
+                fm_id_arr=fm_id_arr,
+                fm_names_by_id=fm_names_by_id,
+                mid_cell_by_fm=mid_cell_by_fm,
+            )
+            dp_guo_unc_mpa = guo_unc_out["dp_mpa"]
+            pp_guo_unc_mpa = guo_unc_out["pp_mpa"]
+            pc_guo_unc = guo_unc_out["pc"]
+        else:
+            dp_guo_unc_mpa = dp_guo_mpa
+            pp_guo_unc_mpa = pp_guo_mpa
+            pc_guo_unc = pc_guo
 
         pp_curr = p_hydro_curr + dp_total
         pc_curr = np.where(p_hydro_curr > 1e4, pp_curr / p_hydro_curr, 1.0)
@@ -929,6 +1163,12 @@ def _run_forward_pass(
         snap_op_total.append((dp_total * 1e-6).copy())
         snap_pp.append((pp_curr * 1e-6).copy())
         snap_pc.append(pc_curr.copy())
+        snap_op_guo.append(dp_guo_mpa.copy())
+        snap_pp_guo.append(pp_guo_mpa.copy())
+        snap_pc_guo.append(pc_guo.copy())
+        snap_op_guo_unc.append(dp_guo_unc_mpa.copy())
+        snap_pp_guo_unc.append(pp_guo_unc_mpa.copy())
+        snap_pc_guo_unc.append(pc_guo_unc.copy())
 
         # Record per-formation horizon traces
         for f_idx, fm in enumerate(retained_formations):
@@ -962,6 +1202,12 @@ def _run_forward_pass(
             trc["hydrostatic_mpa"][step_idx] = p_hydro_curr[mid_i] * 1e-6
             trc["lithostatic_mpa"][step_idx] = sigma_v_curr[mid_i] * 1e-6
             trc["pressure_coeff"][step_idx] = pc_curr[mid_i]
+            trc["overpressure_guo_mpa"][step_idx] = dp_guo_mpa[mid_i]
+            trc["pore_pressure_guo_mpa"][step_idx] = pp_guo_mpa[mid_i]
+            trc["pressure_coeff_guo"][step_idx] = pc_guo[mid_i]
+            trc["overpressure_guo_unconstrained_mpa"][step_idx] = dp_guo_unc_mpa[mid_i]
+            trc["pore_pressure_guo_unconstrained_mpa"][step_idx] = pp_guo_unc_mpa[mid_i]
+            trc["pressure_coeff_guo_unconstrained"][step_idx] = pc_guo_unc[mid_i]
 
     horizon_traces = {
         name: HorizonTrace(name=name, ages_ma=ages, **vals)
@@ -1005,6 +1251,20 @@ def _run_forward_pass(
         present_pc=np.where(p_hydro_curr > 1e4, (p_hydro_curr + dp_total) / p_hydro_curr, 1.0),
         present_formation_idx=fm_id_arr,
         present_thickness_check=thick_check,
+        snapshot_op_guo_mpa=snap_op_guo,
+        snapshot_pp_guo_mpa=snap_pp_guo,
+        snapshot_pc_guo=snap_pc_guo,
+        snapshot_op_guo_unconstrained_mpa=snap_op_guo_unc,
+        snapshot_pp_guo_unconstrained_mpa=snap_pp_guo_unc,
+        snapshot_pc_guo_unconstrained=snap_pc_guo_unc,
+        present_op_guo_mpa=dp_guo_mpa.copy(),
+        present_pp_guo_mpa=pp_guo_mpa.copy(),
+        present_pc_guo=pc_guo.copy(),
+        present_op_guo_unconstrained_mpa=dp_guo_unc_mpa.copy(),
+        present_pp_guo_unconstrained_mpa=pp_guo_unc_mpa.copy(),
+        present_pc_guo_unconstrained=pc_guo_unc.copy(),
+        paleo_pressure_diagnostics=guo_tracker.finalize_diagnostics([fm.name for fm in retained_formations]),
+        guo_meta=guo_tracker.build_meta_summary(),
     )
 
 

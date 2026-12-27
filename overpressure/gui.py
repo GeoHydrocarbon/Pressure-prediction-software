@@ -49,7 +49,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.task_command = None
         self.epoch_records = []
         self.cv_fold = 0; self.cv_folds = 0
-        self.setWindowTitle(f"超压预测软件 · 开发版 {__version__}")
+        self.setWindowTitle(f"超压预测软件 v{__version__}")
         self.setAcceptDrops(True)
         self._dirty = False
         self.resize(1140, 860)
@@ -102,8 +102,13 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.invalidate_seismic_geometry()
         polish_layouts(self)
         self.screen_guard=WindowBoundsGuard(self)
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setInterval(120000)  # every 2 minutes when dirty
+        self.autosave_timer.timeout.connect(self.perform_autosave)
+        self.autosave_timer.start()
         for document in self.shell.workspace.documents.values():document.hide()
         self.shell.workspace.show_map()
+        QTimer.singleShot(400, self._check_autosave_recovery)
 
     def navigate_to_page(self,index):
         if index==2 and hasattr(self,'shell'):
@@ -393,16 +398,62 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             temp.replace(self.project.path)
             self.settings = cfg; self.project = load_project(self.project.path)
             self._set_dirty(False)
+            self._clear_autosave_snapshot()
             self._record_recent_project(self.project.path)
             self.status.setText("项目设置已保存。")
             return True
         except Exception as exc:
             QMessageBox.warning(self, "设置需要修改", str(exc)); return False
 
+    def perform_autosave(self):
+        if not getattr(self, "_dirty", False) or self.process is not None:
+            return None
+        from .autosave import write_autosave
+        try:
+            cfg = self.collect_settings()
+            return write_autosave(self.project.path, cfg)
+        except Exception:
+            return None
+
+    def _clear_autosave_snapshot(self):
+        from .autosave import clear_autosave
+        try:
+            clear_autosave(self.project.path)
+        except Exception:
+            pass
+
+    def _check_autosave_recovery(self):
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+        if not self.isVisible():
+            return
+        from .autosave import clear_autosave, find_recovery_snapshot
+        snap = find_recovery_snapshot(self.project.path)
+        if not snap:
+            return
+        saved_at = snap["meta"].get("saved_at", "未知时间")
+        ans = QMessageBox.question(
+            self,
+            "发现自动备份",
+            f"检测到项目「{self.project.path.stem}」上次异常退出前的自动备份（保存时间：{saved_at}）。\n\n是否恢复该备份？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            try:
+                self.settings = deepcopy(snap["settings"])
+                self.populate()
+                self._set_dirty(True)
+                self.status.setText(f"已恢复自动备份（{saved_at}），请确认后按 Ctrl+S 保存。")
+            except Exception as exc:
+                QMessageBox.warning(self, "恢复备份失败", str(exc))
+        else:
+            clear_autosave(self.project.path)
+
     def _set_dirty(self, dirty: bool):
         self._dirty = bool(dirty)
         suffix = " *" if self._dirty else ""
-        self.setWindowTitle(f"超压预测软件 · 开发版 {__version__} · {self.project.path.stem}{suffix}")
+        self.setWindowTitle(f"超压预测软件 v{__version__} · {self.project.path.stem}{suffix}")
 
     def _record_recent_project(self, path):
         from .preferences import add_recent_project
@@ -506,6 +557,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.presentation_failed = False
         self.cv_fold = 0; self.cv_folds = 0
         self.shell.task_dock.show()
+        self.shell.set_task_log_expanded(True)
         self.progress.setRange(0, 0)
         for button in self.actions: button.setEnabled(False)
         self.cancel_button.setEnabled(command in ("train", "cross-validate", "refit", "predict-seismic", "prepare-seismic-view", "predict-wells",'traditional-trend','traditional-predict'))
@@ -577,6 +629,11 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
                 try:self.traditional.load_result(event['path'],artifact)
                 except Exception as exc:
                     self.presentation_failed=True;self.log.appendPlainText('传统方法成果载入失败：'+str(exc))
+            if self.task_command == "predict-wells" or artifact == "predict-wells":
+                try:
+                    self.register_ml_prediction_curves(event["path"])
+                except Exception as exc:
+                    self.log.appendPlainText(f"预测成果已生成，自动登记到对应井下时提示：{exc}")
             try:
                 if artifact not in ("seismic_trial", "seismic_view", "seismic_volume", "seismic_index",'traditional_trend','traditional_prediction'): self.charts.load_directory(event["path"])
             except (ValueError, OSError): pass
@@ -638,6 +695,9 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.shell.workspace.shutdown()
         self.library.stop();self.shell.curve_viewer.stop()
         self.train_files.stop_worker();self.well_prediction.log_files.stop_worker();self.well_prediction.point_files.stop_worker()
+        if hasattr(self, "autosave_timer"):
+            self.autosave_timer.stop()
+        self._clear_autosave_snapshot()
         self.geometry_timer.stop()
         proc=self.geometry_process; self.geometry_process=None
         if proc is not None:
@@ -720,7 +780,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             elif choice == choices[2]:
                 self.shell.import_well_formations(file_path=tables[0])
             else:
-                self.shell.show_page(9)
+                self.shell.show_page('basin_modeling')
                 try:
                     self.basin_modeling.import_excel(tables[0])
                     self.status.setText(f"已载入 1D 盆地模拟数据：{tables[0].name}")
@@ -763,6 +823,161 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         except Exception as exc:
             self.log.appendPlainText('1D 盆地模拟配置保存失败：'+str(exc))
 
+    def register_ml_prediction_curves(self, result_path) -> list[str]:
+        """Auto-register completed ML well pressure predictions under matching wells in WellLibrary.
+
+        Curves are tagged with ``role='prediction'`` so they are strictly excluded from training
+        features and target labels (preventing data leakage), named by algorithm so same-algorithm
+        re-runs overwrite while different algorithms coexist for overlay comparison.
+        """
+        from .well_library import merge_wells
+        from .data import sha256_file
+        from .model_names import model_info
+        from .well_points import ROLE_LABELS
+
+        res_dir = Path(result_path)
+        metrics_path = res_dir / "metrics.json"
+        if not metrics_path.is_file():
+            return []
+        report = json.loads(metrics_path.read_text(encoding="utf-8"))
+        if report.get("status") not in (None, "completed"):
+            return []
+        model_path = str(report.get("model") or "")
+        info = model_info(model_path) if model_path else {"name": "模型", "algorithm": "模型", "smoke": False}
+        if info.get("smoke"):
+            return []
+        algorithm = str(info.get("algorithm") or "模型")
+        model_label = str(info.get("name") or algorithm)
+        method_key = f"ml:{algorithm.lower()}"
+        base_pressure_name = f"预测压力·{algorithm}"
+        base_pc_name = f"预测压力系数·{algorithm}"
+        fluid_density = float(report.get("fluid_density", 1.03))
+
+        per_well = report.get("per_well_files") or []
+        entries_to_register: list[dict] = []
+        if per_well:
+            for entry in per_well:
+                if int(entry.get("valid_points", 1)) <= 0:
+                    continue
+                source = res_dir / entry["path"]
+                if not source.is_file():
+                    continue
+                expected_sha = entry.get("sha256")
+                if expected_sha and sha256_file(source) != expected_sha:
+                    raise ValueError(f"预测成果文件校验失败：{source.name}")
+                has_pc = entry.get("has_pressure_coefficient")
+                if has_pc is None:
+                    # Inspect header lazily for backward compatibility
+                    try:
+                        hdr = source.open("r", encoding="utf-8-sig").readline()
+                        has_pc = "pressure_coefficient" in [c.strip() for c in hdr.split(",")]
+                    except OSError:
+                        has_pc = False
+                entries_to_register.append(
+                    dict(
+                        well=str(entry["well"]),
+                        source=source,
+                        rows=int(entry.get("rows", 0)),
+                        depth_min=float(entry.get("depth_min", 0.0)),
+                        depth_max=float(entry.get("depth_max", 0.0)),
+                        has_pc=bool(has_pc),
+                        evaluation_role=str(entry.get("evaluation_role") or ""),
+                    )
+                )
+        else:
+            pred_csv = res_dir / "predictions.csv"
+            if pred_csv.is_file():
+                import numpy as np
+                import pandas as pd
+                df = pd.read_csv(pred_csv, dtype={"well": "string"})
+                if {"well", "Depth", "Pp_pred"} <= set(df.columns):
+                    roles_map = report.get("well_roles") or {}
+                    has_pc_col = "pressure_coefficient" in df.columns
+                    for wname, grp in df.groupby("well", sort=False):
+                        valid_p = pd.to_numeric(grp["Pp_pred"], errors="coerce")
+                        if not np.isfinite(valid_p).any():
+                            continue
+                        valid_z = pd.to_numeric(grp["Depth"], errors="coerce").dropna()
+                        has_pc = bool(has_pc_col and np.isfinite(pd.to_numeric(grp["pressure_coefficient"], errors="coerce")).any())
+                        entries_to_register.append(
+                            dict(
+                                well=str(wname),
+                                source=pred_csv,
+                                rows=int(len(grp)),
+                                depth_min=float(valid_z.min()) if len(valid_z) else 0.0,
+                                depth_max=float(valid_z.max()) if len(valid_z) else 0.0,
+                                has_pc=has_pc,
+                                evaluation_role=str(roles_map.get(str(wname), "")),
+                            )
+                        )
+
+        if not entries_to_register:
+            return []
+
+        incoming = []
+        registered_wells: list[str] = []
+        has_any_pc = False
+        for item in entries_to_register:
+            wname = item["well"]
+            existing = next((well["curves"] for well in self.library.wells if well["name"] == wname), [])
+            protected = {
+                ref["name"]
+                for ref in existing
+                if ref.get("role") != "prediction" or ref.get("method") != method_key
+            }
+            eval_role = item["evaluation_role"]
+            role_label = ROLE_LABELS.get(eval_role, "")
+            curve_defs = [(base_pressure_name, "Pp_pred", "MPa")]
+            if item.get("has_pc"):
+                curve_defs.append((base_pc_name, "pressure_coefficient", "无量纲"))
+                has_any_pc = True
+            curves = []
+            for base_name, col_name, unit_name in curve_defs:
+                candidate = base_name
+                suffix = 2
+                while candidate in protected:
+                    candidate = f"{base_name} ({suffix})"
+                    suffix += 1
+                protected.add(candidate)
+                curve_ref = dict(
+                    path=str(item["source"]),
+                    well_column="well",
+                    well_value=wname,
+                    depth_column="Depth",
+                    depth_unit="m",
+                    rows=item["rows"],
+                    depth_min=item["depth_min"],
+                    depth_max=item["depth_max"],
+                    name=candidate,
+                    column=col_name,
+                    unit=unit_name,
+                    role="prediction",
+                    method=method_key,
+                    algorithm=algorithm,
+                    model=model_path,
+                    model_name=model_label,
+                    evaluation_role=eval_role,
+                    evaluation_role_label=role_label,
+                    result=str(res_dir),
+                )
+                if col_name == "pressure_coefficient":
+                    curve_ref["fluid_density"] = fluid_density
+                curves.append(curve_ref)
+            incoming.append(dict(name=wname, curves=curves, _training_default=False))
+            registered_wells.append(wname)
+
+        prev_wells = self.library.checked(self.library.well_list)
+        prev_features = self.library.checked(self.library.feature_list) or list(FEATURES)
+        self.library.wells = merge_wells(self.library.wells, incoming)
+        self.library.refresh(prev_wells, prev_features)
+        self.shell.signature = None
+        self.shell.refresh_tree()
+        summary_names = f"{base_pressure_name}、{base_pc_name}" if has_any_pc else base_pressure_name
+        self.log.appendPlainText(
+            f"已将 {len(registered_wells)} 口井的机器学习预测曲线（{summary_names}，ρ_w={fluid_density:g} g/cm³）登记到左侧对应井下（仅用于对比展示，不参与模型训练）。"
+        )
+        return registered_wells
+
     def register_basin_curves_to_library(self, well_name: str, curve_refs: list[dict], *, open_viewer: bool = True) -> list[dict]:
         """Register 1D basin modeling present-day depth curves into the project WellLibrary for overlay comparison."""
         from .well_library import merge_wells
@@ -782,7 +997,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
                 if not preferred:
                     preferred = [c for c in well_obj["curves"] if c["name"] in ("Pp_basin", "Temp_basin", "EasyRo_basin")]
                 if preferred:
-                    self.shell.show_page(0)
+                    self.shell.show_page('well_curves')
                     self.shell.curve_viewer.show_curves(well_name, preferred, overlay=True)
         return curve_refs
 
@@ -799,9 +1014,14 @@ def configure_application(app):
     app.setStyleSheet(QSS)
     app.setProperty('overpressureConfigured',True)
 def main():
+    from .crash_handler import install_global_exception_hook
     app = QApplication(sys.argv)
     configure_application(app)
-    window = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None); window.show()
+    holder = [None]
+    install_global_exception_hook(parent_getter=lambda: holder[0])
+    window = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None)
+    holder[0] = window
+    window.show()
     return app.exec()
 
 

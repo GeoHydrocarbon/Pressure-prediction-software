@@ -97,10 +97,18 @@ def _set_present_hf_in_payload(payload: dict[str, Any], q0_mw: float) -> None:
     if str(opts.get("thermal_model", "transient")).lower() == "rifting":
         eps = payload.get("rifting_episodes") or []
         for ep in eps:
+            ep["present_hf_mw_m2"] = round(float(q0_mw), 3)
             ep["base_hf_mw_m2"] = round(float(q0_mw), 3)
 
 
 def _get_present_hf_from_payload(payload: dict[str, Any]) -> float:
+    opts = payload.get("options") or {}
+    if str(opts.get("thermal_model", "transient")).lower() == "rifting":
+        eps = payload.get("rifting_episodes") or []
+        if eps and isinstance(eps[0], dict):
+            val = eps[0].get("present_hf_mw_m2", eps[0].get("base_hf_mw_m2"))
+            if val is not None:
+                return float(val)
     rows = _ensure_sorted_hf_rows(payload)
     return float(rows[0]["heat_flow_mw_m2"])
 

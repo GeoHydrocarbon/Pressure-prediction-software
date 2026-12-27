@@ -490,9 +490,13 @@ class SlicePanel(QWidget):
         if not self.remote or not self.reader_process:
             QMessageBox.information(self, "先载入地震成果", "请先选择 SEG-Y 成果目录并点击“载入切片”。"); return
         from .horizon_dialog import HorizonImportDialog
+        from .ui_style import cleanup_dialog
         dialog = HorizonImportDialog(self, self.view.time_convention)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.import_horizon_config(dialog.config())
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.import_horizon_config(dialog.config())
+        finally:
+            cleanup_dialog(dialog)
 
     def import_horizon_config(self, config):
         if not self.remote or not self.reader_process:
@@ -513,10 +517,14 @@ class SlicePanel(QWidget):
         if key not in self.horizon_entries:return
         source=self.horizon_entries[key]['source'];entries={k:v for k,v in self.horizon_entries.items() if v['source']==source}
         from .horizon_interpolation_dialog import HorizonInterpolationDialog
+        from .ui_style import cleanup_dialog
         dialog=HorizonInterpolationDialog(self,entries,key)
-        if dialog.exec()==QDialog.DialogCode.Accepted:
-            try:self.interpolate_horizon(dialog.parameters())
-            except ValueError as exc:QMessageBox.warning(self,'无法开始插值',str(exc))
+        try:
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                try:self.interpolate_horizon(dialog.parameters())
+                except ValueError as exc:QMessageBox.warning(self,'无法开始插值',str(exc))
+        finally:
+            cleanup_dialog(dialog)
 
     def interpolate_horizon(self,parameters):
         if not self.remote or not self.reader_process:raise ValueError('请先载入 SEG-Y 压力成果')
@@ -552,7 +560,12 @@ class SlicePanel(QWidget):
     def compare_well(self):
         try:
             from .well_compare import WellCompareDialog
-            dialog=WellCompareDialog(self,self.mapped_well(),self.well_combo.currentText()); dialog.exec()
+            from .ui_style import cleanup_dialog
+            dialog=WellCompareDialog(self,self.mapped_well(),self.well_combo.currentText())
+            try:
+                dialog.exec()
+            finally:
+                cleanup_dialog(dialog)
         except Exception as exc:QMessageBox.warning(self,'井震对比',str(exc))
 
     def refresh_display(self, *_):

@@ -81,3 +81,12 @@ class ProjectRemovalTests(unittest.TestCase):
         cfg,_=self.remove(dict(section_view='s',path='density.sgy'))
         self.assertEqual(cfg['workspace']['section_views'],[]);self.assertEqual(cfg['seismic']['density_file'],'density.sgy')
         cfg,_=self.remove(dict(plane_map_view='m'));self.assertEqual(cfg['workspace']['plane_attributes'],ws['plane_attributes'])
+
+    def test_removing_prediction_result_cleans_linked_well_prediction_curves(self):
+        self.cfg['workspace']['results'].append(dict(artifact='predict-wells',path='pred_run_1'))
+        self.cfg['project_data']['wells'][0]['curves'].append(
+            dict(name='预测压力·XGBoost',column='Pp_pred',unit='MPa',role='prediction',method='ml:xgboost',result='pred_run_1',path='pred_run_1/per_well/001_A_predictions.csv')
+        )
+        cfg,effects=self.remove(dict(result='predict-wells',path='pred_run_1'))
+        self.assertTrue(effects['spatial'])
+        self.assertEqual([c['name'] for c in cfg['project_data']['wells'][0]['curves']],['Depth','Pp'])

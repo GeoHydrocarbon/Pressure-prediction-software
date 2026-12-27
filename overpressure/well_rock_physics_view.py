@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QTabWidget,QComboBox,
     QPlainTextEdit,QTableWidget,QTableWidgetItem,QDialog,QDialogButtonBox,QFileDialog,QMessageBox)
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg,NavigationToolbar2QT
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 from .well_curve_viewer import CurveViewer
@@ -16,6 +16,7 @@ from .rock_physics_view import RockPhysicsResultView
 from .rock_physics.well_model import OUTPUT_UNITS
 from .charts import FigureStyle,export_figure,apply_typography
 from .flow_layout import FlowLayout
+from .plot_settings import UnifiedPlotToolbar
 
 
 class WellRockPhysicsResultView(QWidget):
@@ -36,11 +37,11 @@ class WellRockPhysicsResultView(QWidget):
         self.cross=QWidget();box=QVBoxLayout(self.cross);row=QHBoxLayout();self.x=QComboBox();self.y=QComboBox();self.color=QComboBox();self.color.addItem('不着色','')
         for name in self.numeric:self.x.addItem(name);self.y.addItem(name);self.color.addItem(name,name)
         for label,widget in [('横轴',self.x),('纵轴',self.y),('着色',self.color)]:row.addWidget(QLabel(label));row.addWidget(widget)
-        box.addLayout(row);self.cross_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.cross_toolbar=NavigationToolbar2QT(self.cross_canvas,self);box.addWidget(self.cross_toolbar);box.addWidget(self.cross_canvas,1)
+        box.addLayout(row);self.cross_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.cross_toolbar=UnifiedPlotToolbar(self.cross_canvas,self,on_style=self.edit_plot_style,on_copy=self.copy_to_clipboard,on_export=self.export_plot);box.addWidget(self.cross_toolbar);box.addWidget(self.cross_canvas,1)
         self.tabs.addTab(self.cross,'交会图');self.x.setCurrentText('vp');self.y.setCurrentText('VP_RP');self.color.setCurrentIndex(self.color.findData('Depth'))
         for combo in (self.x,self.y,self.color):combo.currentIndexChanged.connect(self.draw_cross)
         self.draw_cross()
-        self.scan_page=QWidget();box=QVBoxLayout(self.scan_page);self.scan_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.scan_toolbar=NavigationToolbar2QT(self.scan_canvas,self);box.addWidget(self.scan_toolbar);box.addWidget(self.scan_canvas,1)
+        self.scan_page=QWidget();box=QVBoxLayout(self.scan_page);self.scan_canvas=FigureCanvasQTAgg(Figure(layout='constrained'));self.scan_toolbar=UnifiedPlotToolbar(self.scan_canvas,self,on_style=self.edit_plot_style,on_copy=self.copy_to_clipboard,on_export=self.export_plot);box.addWidget(self.scan_toolbar);box.addWidget(self.scan_canvas,1)
         self.scan_table=QTableWidget();box.addWidget(self.scan_table);self.tabs.addTab(self.scan_page,'敏感性 / 标定');self.draw_scan()
         from .reservoir_avo_view import ReservoirAvoWorkbench
         self.reservoir_avo=ReservoirAvoWorkbench(owner=owner,result=self.result,result_path=self.path,standalone=False)
@@ -122,7 +123,7 @@ class WellRockPhysicsResultView(QWidget):
         if self.owner is None:return
         panel=self.owner.rock_physics
         if panel.process is not None:self.status.setText('请等待当前岩石物理任务完成或取消后再编辑。');return
-        panel.workflow.set_scheme(deepcopy(self.result['parameters']['adopted_scheme']));panel.workflow_tabs.setCurrentIndex(0);self.owner.shell.show_page(8)
+        panel.workflow.set_scheme(deepcopy(self.result['parameters']['adopted_scheme']));panel.workflow_tabs.setCurrentWidget(panel.workflow);self.owner.shell.show_page('rock_physics')
 
     def _apply_style_inplace(self, new_style):
         from .plot_settings import apply_style_to_canvas

@@ -253,11 +253,20 @@ class RockPhysicsPanel(QWidget):
         self.process=None;self.set_busy(False);process.blockSignals(True);process.deleteLater()
         if self.cancelled:self.status.setText('计算已取消。');return
         if code==0 and self.completed and self.completed.get('event')=='preview':
-            self.workflow.show_preview(self.completed['result']);self.status.setText('输入质控预览完成。');return
+            preview_res=self.completed['result']
+            from PySide6.QtCore import QTimer
+            from shiboken6 import isValid
+            QTimer.singleShot(0, lambda res=preview_res: (self.workflow.show_preview(res), self.status.setText('输入质控预览完成。')) if isValid(self) else None)
+            return
         if code==0 and self.completed and isinstance(self.completed.get('result'),dict) and self.completed.get('path'):
             event=self.completed
-            self.status.setText('计算完成：'+event['result'].get('title','')+'。成果已在中央绘图窗口打开。' if event['result'].get('kind')=='well_log' else '计算完成：'+event['path'])
-            self.status.setToolTip(event['path']);self.resultReady.emit(event['path'],event['result'])
+            from PySide6.QtCore import QTimer
+            from shiboken6 import isValid
+            def _emit_ready(ev=event):
+                if not isValid(self):return
+                self.status.setText('计算完成：'+ev['result'].get('title','')+'。成果已在中央绘图窗口打开。' if ev['result'].get('kind')=='well_log' else '计算完成：'+ev['path'])
+                self.status.setToolTip(ev['path']);self.resultReady.emit(ev['path'],ev['result'])
+            QTimer.singleShot(0, _emit_ready)
         else:
             detail=self.worker_error
             if not detail and self.stderr.strip():detail=self.stderr.strip().splitlines()[-1]

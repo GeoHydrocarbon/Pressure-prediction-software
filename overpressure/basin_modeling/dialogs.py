@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -38,6 +39,13 @@ from matplotlib.figure import Figure
 
 from ..ui_style import WindowBoundsGuard
 from .editors import SpreadsheetTable
+from .guo_overpressure import (
+    GUO_EXPULSION_MODE_CHOICES,
+    GUO_MODEL_MODE_CHOICES,
+    GUO_POROSITY_SOURCE_CHOICES,
+    GUO_RECLOSING_MODE_CHOICES,
+    GuoOverpressureParams,
+)
 from .kinetics import (
     EASY_RO_A_SEC,
     EASY_RO_E_KCAL,
@@ -113,6 +121,7 @@ class DefaultParametersDialog(QDialog):
         self._build_fluid_tab()
         self._build_kinetics_tab()
         self._build_thermal_solver_tab()
+        self._build_guo_overpressure_tab()
 
         # Bottom action bar
         footer = QHBoxLayout()
@@ -360,6 +369,164 @@ class DefaultParametersDialog(QDialog):
         scroll.setWidget(body)
         self.tabs.addTab(scroll, "热导率校正与求解器")
 
+    def _build_guo_overpressure_tab(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        form = QFormLayout(body)
+        form.setSpacing(8)
+
+        intro = QLabel(
+            "基于郭小文教授《生油增压定量化评价模型》(第二章，Ⅰ型干酪根) 与《生气增压定量化评价模型》(第四章，Ⅲ型/含油裂解统一模型)。\n"
+            "与现有达西渗流耦合超压并行输出；如需录入方解石脉包裹体古压力或构造排烃泄压事件，请前往菜单「输入 → 古压力与构造排烃约束点…」。"
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet(
+            "background: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 3px; padding: 6px 10px; color: #334155;"
+        )
+        form.addRow(intro)
+
+        self.guo_enabled_check = QCheckBox("启用郭小文生烃增压解析模型计算")
+        form.addRow(self.guo_enabled_check)
+
+        self.guo_mode_combo = QComboBox()
+        for key, label in GUO_MODEL_MODE_CHOICES:
+            self.guo_mode_combo.addItem(label, key)
+        form.addRow("生烃增压模型路由", self.guo_mode_combo)
+
+        def make_spin(lo: float, hi: float, dec: int, step: float, suffix: str = "") -> QDoubleSpinBox:
+            sp = QDoubleSpinBox()
+            sp.setRange(lo, hi)
+            sp.setDecimals(dec)
+            sp.setSingleStep(step)
+            if suffix:
+                sp.setSuffix(suffix)
+            return sp
+
+        self.guo_alpha_spin = make_spin(0.01, 1.0, 3, 0.05)
+        self.guo_beta_spin = make_spin(0.01, 1.0, 3, 0.05)
+        form.addRow("石油残留系数 α（生油封闭能力，0~1）", self.guo_alpha_spin)
+        form.addRow("天然气残留系数 β（生气封闭能力，0~1）", self.guo_beta_spin)
+
+        exp_group = QGroupBox("幕式水力破裂排烃与再封闭界限设置")
+        exp_form = QFormLayout(exp_group)
+        exp_form.setSpacing(6)
+        exp_form.setContentsMargins(10, 10, 10, 10)
+
+        self.guo_expulsion_combo = QComboBox()
+        for key, label in GUO_EXPULSION_MODE_CHOICES:
+            self.guo_expulsion_combo.addItem(label, key)
+        exp_form.addRow("幕式破裂排烃模式", self.guo_expulsion_combo)
+
+        self.guo_frac_pc_spin = make_spin(1.05, 4.0, 2, 0.05)
+        self.guo_frac_pc_spin.setToolTip("当生烃孔隙压力系数 PC 达到此界限时，自动触发水力破裂排烃泄压（默认 2.00）")
+        exp_form.addRow("破裂排烃触发压力系数界限 PC_破裂", self.guo_frac_pc_spin)
+
+        self.guo_reclosing_mode_combo = QComboBox()
+        for key, label in GUO_RECLOSING_MODE_CHOICES:
+            self.guo_reclosing_mode_combo.addItem(label, key)
+        exp_form.addRow("排烃后泄压界限方式", self.guo_reclosing_mode_combo)
+
+        self.guo_reclosing_pc_spin = make_spin(1.00, 3.50, 2, 0.05)
+        self.guo_reclosing_pc_spin.setToolTip(
+            "裂缝排烃后重新闭合时的压力系数界限（默认 1.20，必须小于 PC_破裂；对应 ΔP_再封闭 = (PC_再封闭 - 1) × P_h）"
+        )
+        exp_form.addRow("排烃后再封闭压力系数界限 PC_再封闭", self.guo_reclosing_pc_spin)
+
+        self.guo_post_dp_spin = make_spin(0.0, 80.0, 2, 1.0, " MPa")
+        self.guo_post_dp_spin.setToolTip("仅当选择「按固定残余超压」时生效；设为 0 表示排烃后直接泄至静水压")
+        exp_form.addRow("排烃后固定残余超压界限 ΔP_排", self.guo_post_dp_spin)
+
+        self.guo_expulsion_hint_label = QLabel("")
+        self.guo_expulsion_hint_label.setWordWrap(True)
+        self.guo_expulsion_hint_label.setStyleSheet(
+            "background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 3px; "
+            "padding: 5px 8px; color: #1E40AF; font-size: 11px;"
+        )
+        exp_form.addRow(self.guo_expulsion_hint_label)
+        form.addRow(exp_group)
+
+        self.guo_expulsion_combo.currentIndexChanged.connect(self._sync_guo_expulsion_controls)
+        self.guo_reclosing_mode_combo.currentIndexChanged.connect(self._sync_guo_expulsion_controls)
+        self.guo_frac_pc_spin.valueChanged.connect(self._sync_guo_expulsion_controls)
+        self.guo_reclosing_pc_spin.valueChanged.connect(self._sync_guo_expulsion_controls)
+        self.guo_post_dp_spin.valueChanged.connect(self._sync_guo_expulsion_controls)
+
+        self.guo_phi_source_combo = QComboBox()
+        for key, label in GUO_POROSITY_SOURCE_CHOICES:
+            self.guo_phi_source_combo.addItem(label, key)
+        form.addRow("正常压实孔隙度来源 φ_1", self.guo_phi_source_combo)
+
+        self.guo_om_toc_spin = make_spin(0.5, 2.0, 3, 0.05)
+        self.guo_oil_ph_check = QCheckBox("第二章生油公式包含静水压力原油压缩项 (1 - P_h · C_o)")
+        form.addRow("干酪根/TOC 换算系数 k_OM (M_k = (1-φ)·ρ_m·TOC·k_OM)", self.guo_om_toc_spin)
+        form.addRow(self.guo_oil_ph_check)
+
+        # Physical constants from Chapter 2 & Chapter 4
+        self.guo_rho_k1_spin = make_spin(900.0, 1800.0, 1, 10.0, " kg/m³")
+        self.guo_rho_k2_spin = make_spin(900.0, 1800.0, 1, 10.0, " kg/m³")
+        self.guo_rho_k3_spin = make_spin(900.0, 1800.0, 1, 10.0, " kg/m³")
+        self.guo_ck_spin = make_spin(1e-5, 0.05, 5, 1e-4, " MPa⁻¹")
+        self.guo_rho_o_spin = make_spin(600.0, 1100.0, 1, 10.0, " kg/m³")
+        self.guo_co_spin = make_spin(1e-5, 0.05, 5, 1e-4, " MPa⁻¹")
+        self.guo_rho_w_spin = make_spin(950.0, 1250.0, 1, 5.0, " kg/m³")
+        self.guo_cw_spin = make_spin(1e-5, 0.02, 5, 5e-5, " MPa⁻¹")
+        self.guo_rho_g_spin = make_spin(0.3, 2.0, 4, 0.01, " kg/m³")
+        self.guo_tc_spin = make_spin(150.0, 350.0, 1, 1.0, " K")
+        self.guo_sgo_spin = make_spin(0.0, 0.5, 4, 0.01, " g/g")
+        self.guo_sgw_spin = make_spin(0.0, 0.05, 5, 0.0005, " g/g")
+
+        form.addRow("Ⅰ型干酪根密度 ρ_k1（默认 1200）", self.guo_rho_k1_spin)
+        form.addRow("Ⅱ型干酪根密度 ρ_k2（默认 1350）", self.guo_rho_k2_spin)
+        form.addRow("Ⅲ型干酪根密度 ρ_k3（默认 1550）", self.guo_rho_k3_spin)
+        form.addRow("干酪根压缩系数 C_k（默认 0.0014）", self.guo_ck_spin)
+        form.addRow("地面原油密度 ρ_o（默认 900）", self.guo_rho_o_spin)
+        form.addRow("原油压缩系数 C_o（默认 0.0022）", self.guo_co_spin)
+        form.addRow("地层水密度 ρ_w（默认 1030）", self.guo_rho_w_spin)
+        form.addRow("地层水压缩系数 C_w（默认 0.00044）", self.guo_cw_spin)
+        form.addRow("标况天然气密度 ρ_g（默认 0.6773）", self.guo_rho_g_spin)
+        form.addRow("天然气临界温度 T_c（默认 190.4 K）", self.guo_tc_spin)
+        form.addRow("甲烷在油中溶解度 S_go（默认 0.102 g/g）", self.guo_sgo_spin)
+        form.addRow("甲烷在水中溶解度 S_gw（默认 0.0026 g/g）", self.guo_sgw_spin)
+
+        scroll.setWidget(body)
+        self.tabs.addTab(scroll, "郭小文生烃增压模型")
+
+    def _sync_guo_expulsion_controls(self) -> None:
+        exp_mode = self.guo_expulsion_combo.currentData() or "keep_porosity"
+        recl_mode = self.guo_reclosing_mode_combo.currentData() or "pressure_coeff"
+        is_active = exp_mode != "none"
+        self.guo_frac_pc_spin.setEnabled(is_active)
+        self.guo_reclosing_mode_combo.setEnabled(is_active)
+        self.guo_reclosing_pc_spin.setEnabled(is_active and recl_mode == "pressure_coeff")
+        self.guo_post_dp_spin.setEnabled(is_active and recl_mode == "fixed_dp")
+
+        if not is_active:
+            self.guo_expulsion_hint_label.setText(
+                "当前已关闭自动水力破裂排烃：仅通过残留系数 α/β 及已录入的构造排烃点控制泄压，超压可能持续累积。"
+            )
+            return
+
+        case_lbl = "情形 A（排烃后孔隙度不变）" if exp_mode == "keep_porosity" else "情形 B（排烃后上覆压实闭合）"
+        frac_pc = self.guo_frac_pc_spin.value()
+        if recl_mode == "pressure_coeff":
+            recl_pc = self.guo_reclosing_pc_spin.value()
+            if recl_pc >= frac_pc:
+                self.guo_expulsion_hint_label.setText(
+                    f"⚠ 界限冲突：再封闭压力系数 ({recl_pc:.2f}) 必须小于破裂触发压力系数 ({frac_pc:.2f})。"
+                )
+            else:
+                self.guo_expulsion_hint_label.setText(
+                    f"当前策略（{case_lbl}）：当 PC ≥ {frac_pc:.2f} 时触发水力破裂排烃，"
+                    f"自动泄压至再封闭压力系数 PC = {recl_pc:.2f} 后继续生烃增压。"
+                )
+        else:
+            dp_res = self.guo_post_dp_spin.value()
+            self.guo_expulsion_hint_label.setText(
+                f"当前策略（{case_lbl}）：当 PC ≥ {frac_pc:.2f} 时触发水力破裂排烃，"
+                f"泄压至固定残余超压 ΔP = {dp_res:.2f} MPa 后继续生烃增压。"
+            )
+
     # ---- Load & Collect ----
     def _load_all(
         self,
@@ -430,6 +597,35 @@ class DefaultParametersDialog(QDialog):
         self.calib_tol_spin.setValue(float(options.get("thickness_calib_tol_m", 0.15)))
         self.calib_iter_spin.setValue(int(options.get("thickness_calib_max_iter", 3)))
         self.picard_iter_spin.setValue(int(options.get("thermal_picard_iters", 3)))
+
+        gp = GuoOverpressureParams.from_dict(options.get("guo_overpressure"))
+        self.guo_enabled_check.setChecked(gp.enabled)
+        self.guo_mode_combo.setCurrentIndex(max(0, self.guo_mode_combo.findData(gp.mode)))
+        self.guo_alpha_spin.setValue(gp.oil_retention_alpha)
+        self.guo_beta_spin.setValue(gp.gas_retention_beta)
+        self.guo_expulsion_combo.setCurrentIndex(max(0, self.guo_expulsion_combo.findData(gp.expulsion_mode)))
+        self.guo_frac_pc_spin.setValue(gp.fracture_pressure_coeff)
+        self.guo_reclosing_mode_combo.setCurrentIndex(
+            max(0, self.guo_reclosing_mode_combo.findData(gp.reclosing_mode))
+        )
+        self.guo_reclosing_pc_spin.setValue(gp.reclosing_pressure_coeff)
+        self.guo_post_dp_spin.setValue(gp.post_expulsion_dp_mpa)
+        self._sync_guo_expulsion_controls()
+        self.guo_phi_source_combo.setCurrentIndex(max(0, self.guo_phi_source_combo.findData(gp.porosity_source)))
+        self.guo_om_toc_spin.setValue(gp.om_toc_factor)
+        self.guo_oil_ph_check.setChecked(gp.use_oil_hydrostatic_compression)
+        self.guo_rho_k1_spin.setValue(gp.kerogen_density_type1)
+        self.guo_rho_k2_spin.setValue(gp.kerogen_density_type2)
+        self.guo_rho_k3_spin.setValue(gp.kerogen_density_type3)
+        self.guo_ck_spin.setValue(gp.kerogen_compressibility)
+        self.guo_rho_o_spin.setValue(gp.oil_density)
+        self.guo_co_spin.setValue(gp.oil_compressibility)
+        self.guo_rho_w_spin.setValue(gp.water_density)
+        self.guo_cw_spin.setValue(gp.water_compressibility)
+        self.guo_rho_g_spin.setValue(gp.gas_density_std)
+        self.guo_tc_spin.setValue(gp.gas_critical_temp_k)
+        self.guo_sgo_spin.setValue(gp.gas_solubility_oil)
+        self.guo_sgw_spin.setValue(gp.gas_solubility_water)
 
         self._kinetics_data = {k: v.to_dict() for k, v in build_kinetic_presets(kin_presets).items()}
         self._current_kin_name = None
@@ -583,6 +779,15 @@ class DefaultParametersDialog(QDialog):
         build_kinetic_presets(self._kinetics_data)
         fluid_dict = self._collect_fluid_dict()
         opts = deepcopy(base_options or {})
+        exp_mode = self.guo_expulsion_combo.currentData() or "keep_porosity"
+        recl_mode = self.guo_reclosing_mode_combo.currentData() or "pressure_coeff"
+        frac_pc = self.guo_frac_pc_spin.value()
+        recl_pc = self.guo_reclosing_pc_spin.value()
+        if exp_mode != "none" and recl_mode == "pressure_coeff" and recl_pc >= frac_pc:
+            raise ValueError(
+                f"郭小文生烃增压参数冲突：再封闭压力系数 ({recl_pc:.2f}) 必须小于破裂排烃触发压力系数 ({frac_pc:.2f})。"
+            )
+
         opts.update({
             "thermal_mixing": self.thermal_mix_combo.currentData() or "geometric",
             "apply_sekiguchi_temp_corr": self.sekiguchi_check.isChecked(),
@@ -601,6 +806,32 @@ class DefaultParametersDialog(QDialog):
             "thickness_calib_tol_m": self.calib_tol_spin.value(),
             "thickness_calib_max_iter": self.calib_iter_spin.value(),
             "thermal_picard_iters": self.picard_iter_spin.value(),
+            "guo_overpressure": GuoOverpressureParams(
+                enabled=self.guo_enabled_check.isChecked(),
+                mode=self.guo_mode_combo.currentData() or "auto",
+                oil_retention_alpha=self.guo_alpha_spin.value(),
+                gas_retention_beta=self.guo_beta_spin.value(),
+                kerogen_density_type1=self.guo_rho_k1_spin.value(),
+                kerogen_density_type2=self.guo_rho_k2_spin.value(),
+                kerogen_density_type3=self.guo_rho_k3_spin.value(),
+                kerogen_compressibility=self.guo_ck_spin.value(),
+                oil_density=self.guo_rho_o_spin.value(),
+                oil_compressibility=self.guo_co_spin.value(),
+                water_density=self.guo_rho_w_spin.value(),
+                water_compressibility=self.guo_cw_spin.value(),
+                gas_density_std=self.guo_rho_g_spin.value(),
+                gas_critical_temp_k=self.guo_tc_spin.value(),
+                gas_solubility_oil=self.guo_sgo_spin.value(),
+                gas_solubility_water=self.guo_sgw_spin.value(),
+                om_toc_factor=self.guo_om_toc_spin.value(),
+                porosity_source=self.guo_phi_source_combo.currentData() or "normal_compaction",
+                expulsion_mode=exp_mode,
+                fracture_pressure_coeff=frac_pc,
+                reclosing_mode=recl_mode,
+                reclosing_pressure_coeff=recl_pc,
+                post_expulsion_dp_mpa=self.guo_post_dp_spin.value(),
+                use_oil_hydrostatic_compression=self.guo_oil_ph_check.isChecked(),
+            ).to_dict(),
         })
         return {
             "lithology_library": lith_dict,
@@ -654,6 +885,7 @@ class ModelPrinciplesDialog(QDialog):
             "3. 成熟度模型 (Easy%Ro)",
             "4. 干酪根生排烃动力学",
             "5. 1D 古压力与水力破裂模型",
+            "6. 郭小文生油/生气增压解析模型",
         ])
         splitter.addWidget(self.nav)
 
@@ -665,6 +897,7 @@ class ModelPrinciplesDialog(QDialog):
         self.stack.addWidget(self._page_maturity())
         self.stack.addWidget(self._page_kinetics())
         self.stack.addWidget(self._page_overpressure())
+        self.stack.addWidget(self._page_guo_overpressure())
 
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav.setCurrentRow(0)
@@ -814,5 +1047,22 @@ class ModelPrinciplesDialog(QDialog):
         <p>当计算超压超过水力破裂压力上限 <code>ΔP_max = f_frac · σ_v - P_hydro</code> 时，触发微破裂增渗迭代（渗透率放大 {c.fracture_perm_multiplier:g}×）并将超压钳位在破裂压力以内。</p>
         <h3>5.3 超压成因分解（总超压 vs 纯欠压实）</h3>
         <p>每个时间步并行求解两套压力场：<b>纯欠压实场</b>（Q_hc = 0）与<b>总耦合场</b>（含 Q_hc），两者之差即为生烃增压增量，在图 04 中直观对比。</p>
+        """
+        return self._html_box(html)
+
+    def _page_guo_overpressure(self) -> QWidget:
+        html = """
+        <h2>6. 郭小文生油/生气增压定量化评价模型</h2>
+        <p>在相同深度与正常压实状态对比基准下，基于<b>质量守恒、孔隙体积守恒与流体统一压力系统</b>建立的解析生烃增压模型，支持生油、生气（含原油二次裂解）及幕式排烃评价。</p>
+        <h3>6.1 第二章：Ⅰ型干酪根生油增压模型</h3>
+        <p>排烃前生油增压方程（式 2-23，其中 A = HI/1000，D = ρ_k / ρ_o，α 为石油残留系数）：</p>
+        <div class='eq'>ΔP = [ A·F·M_k · (α·D·(1 - P_h·C_o) - 1) ] / [ C_w·V_w1·ρ_k + (1 - A·F)·C_k·M_k + α·A·F·M_k·D·C_o ]</div>
+        <p>发生排烃后支持两种情景：<b>情形 A（式 2-27）</b>排烃后孔隙度保持不变；<b>情形 B（式 2-29）</b>上覆地层压实闭合前期消耗的干酪根空间。</p>
+        <h3>6.2 第四章：Ⅲ型及含油裂解统一生气增压模型</h3>
+        <p>先扣除甲烷在原油与地层水中的溶解量 M_gs = M_o·S_go + V_w1·ρ_w·S_gw，得到游离气残留质量 M_gr = β·(M_g - M_gs)；结合实际气体状态方程与 Standing (1952) 压缩因子 Z_D = 0.2173·a·(P_h + P) + b，得到闭式一元二次方程（式 4-20 ~ 4-24）：</p>
+        <div class='eq'>A·(P_h + P)² - B·(P_h + P) - C = 0  ⇒  P = [ B + √(B² + 4·A·C) ] / (2·A) - P_h</div>
+        <p>当游离气质量 M_gr = 0 时，C = 0，该方程严格退化为第二章生油增压公式。默认开启幕式水力破裂排烃（情形 A，可在「郭小文生烃增压模型」参数页自定义破裂触发压力系数 PC_破裂 与排烃后再封闭压力系数 PC_再封闭，默认 2.0 → 1.2，亦支持按固定残余超压 MPa 泄压），干酪根质量浓度 M_k 按干岩石骨架质量 (1 - φ)·ρ_m·TOC·k_OM 计算，排烃后按情形 A/B（式 4-25 ~ 4-49，含 R_o ≥ 2.0% 原油完全裂解判据）继续计算再生烃增压。</p>
+        <h3>6.3 构造排烃与古压力包裹体单向泄压约束</h3>
+        <p>支持按目标层位录入流体包裹体古压力或已知构造活动期（单点瞬时或起止时间窗口）：仅当该时刻计算压力 <b>大于</b> 目标古压力时触发单向构造泄压，按指定油气排出策略（默认气优先排出，可选按体积比例同排或仅排游离气）反算新的残留油气质量并继续演化；抬升剥蚀期自动强制按情形 A 保持孔隙度，避免虚假压实闭合；若计算压力低于实测古压力，则拒绝硬抬高压力并在诊断表中提示残差，同时保留无构造排烃理论曲线供双线对比。</p>
         """
         return self._html_box(html)

@@ -3,10 +3,10 @@ from pathlib import Path
 import json
 from PySide6.QtCore import Qt, QTimer, QUrl, QSize,QItemSelectionModel
 from PySide6.QtGui import QAction, QDesktopServices
-from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
+from PySide6.QtWidgets import (QApplication,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
     QTabWidget,QDockWidget,QTreeWidget,QTreeWidgetItem,QStackedWidget,QScrollArea,
     QProgressBar,QToolBar,QToolButton,QStyle,QSizePolicy,QMenu,QMessageBox,QBoxLayout,QFormLayout,QDialog,QDialogButtonBox,QAbstractItemView,QFileDialog,QLineEdit,QSpinBox,QComboBox,QInputDialog)
-from .modules.catalog import MODULES, module_for_page
+from .modules.catalog import MODULES, PAGE_INDEX, module_for_page, resolve_data_tab, resolve_page
 
 
 class DocumentTabs(QTabWidget):
@@ -89,6 +89,7 @@ class WorkstationShell:
         self.tree=ProjectTree(window);self.tree.setHeaderHidden(True);self.tree.setIndentation(16)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setMinimumWidth(150);self.tree.setUniformRowHeights(True)
+        self.tree.itemClicked.connect(self.on_tree_item_clicked)
         self.tree.itemDoubleClicked.connect(self.open_item)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self.context_menu)
@@ -104,16 +105,25 @@ class WorkstationShell:
         self.parameters.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
         self.parameter_dock.setWidget(self.parameters)
         self.install_plot_parameters()
-        first,second=window.training_algorithm_card,window.training_physics_card
-        training_layout=first.parentWidget().layout();position=training_layout.indexOf(first)
-        training_layout.removeWidget(first);training_layout.removeWidget(second)
-        training_layout.insertWidget(position,ParameterColumns(first,second))
+        # Two-column training layout: Left = wells & feature selection, Right = algorithm & physics.
+        left_card=window.library.training_card
+        alg_card,phys_card=window.training_algorithm_card,window.training_physics_card
+        training_layout=left_card.parentWidget().layout();position=training_layout.indexOf(left_card)
+        training_layout.removeWidget(left_card);training_layout.removeWidget(alg_card);training_layout.removeWidget(phys_card)
+        right_col=QWidget();right_box=QVBoxLayout(right_col);right_box.setProperty('preserveMargins',True);right_box.setContentsMargins(0,0,0,0);right_box.setSpacing(8)
+        right_box.addWidget(alg_card);right_box.addWidget(phys_card);right_box.addStretch()
+        training_layout.insertWidget(position,ParameterColumns(left_card,right_col))
         self.task_dock=self.dock('任务与日志','taskLog',Qt.DockWidgetArea.BottomDockWidgetArea)
-        task=QWidget();layout=QVBoxLayout(task);layout.setContentsMargins(8,6,8,6);layout.setSpacing(6)
+        task=QWidget();layout=QVBoxLayout(task);layout.setProperty('preserveMargins',True);layout.setContentsMargins(8,4,8,4);layout.setSpacing(4)
         row=QHBoxLayout();window.progress=QProgressBar();window.progress.setRange(0,100);window.progress.setValue(0)
-        row.addWidget(window.progress,1);window.cancel_button=QPushButton('取消任务');window.cancel_button.setEnabled(False)
+        row.addWidget(window.progress,1)
+        self.log_toggle_btn=QPushButton('展开日志');self.log_toggle_btn.setCheckable(True);self.log_toggle_btn.setChecked(False)
+        self.log_toggle_btn.toggled.connect(self.set_task_log_expanded)
+        row.addWidget(self.log_toggle_btn)
+        window.cancel_button=QPushButton('取消任务');window.cancel_button.setEnabled(False)
         window.cancel_button.clicked.connect(window.cancel_task);row.addWidget(window.cancel_button);layout.addLayout(row)
-        window.log.setMinimumHeight(45);layout.addWidget(window.log,1);self.task_dock.setWidget(task)
+        window.log.setMinimumHeight(90);window.log.hide();layout.addWidget(window.log,1);self.task_dock.setWidget(task)
+        self.task_dock.setMaximumHeight(64)
         window.status=QLabel('就绪');window.status.setObjectName('statusMessage');window.status.setMinimumWidth(0)
         window.status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred);window.statusBar().addWidget(window.status,1)
         window.project_label=QLabel(window.project.path.name);window.project_label.setObjectName('projectPath');window.project_label.setToolTip(str(window.project.path))
@@ -133,6 +143,16 @@ class WorkstationShell:
         window.resize(1440,940)
         self.reset_layout();self.refresh_tree();self.page_changed(window.pages.currentIndex())
         QTimer.singleShot(2500,self.maybe_auto_check_updates)
+
+    def set_task_log_expanded(self, expanded: bool):
+        expanded = bool(expanded)
+        self.w.log.setVisible(expanded)
+        self.task_dock.setMaximumHeight(16777215 if expanded else 64)
+        if hasattr(self, 'log_toggle_btn'):
+            self.log_toggle_btn.blockSignals(True)
+            self.log_toggle_btn.setChecked(expanded)
+            self.log_toggle_btn.setText('收起日志' if expanded else '展开日志')
+            self.log_toggle_btn.blockSignals(False)
 
     def dock(self,title,name,area):
         dock=QDockWidget(title,self.w);dock.setObjectName(name)
@@ -164,15 +184,17 @@ class WorkstationShell:
         if guard:self.w.actions.append(act)
         return act
 
-    def show_page(self,index,tab=None):
-        if index==2:self.open_time_depth();return
-        if index==0 and tab in (1,2):
-            self.w.data_tabs.setCurrentIndex(tab);self.data_dialog.show();self.data_dialog.raise_()
+    def show_page(self,target,tab=None):
+        index=resolve_page(target)
+        tab_index=resolve_data_tab(tab)
+        if index==PAGE_INDEX['time_depth']:self.open_time_depth();return
+        if index==PAGE_INDEX['well_curves'] and tab_index in (1,2):
+            self.w.data_tabs.setCurrentIndex(tab_index);self.data_dialog.show();self.data_dialog.raise_()
             return
         self.w.nav.setCurrentRow(index)
         self.w.pages.setCurrentIndex(index)
         self.workspace.show_page(index)
-        if tab is not None:self.w.data_tabs.setCurrentIndex(tab)
+        if tab_index is not None:self.w.data_tabs.setCurrentIndex(tab_index)
 
     def open_time_depth(self,method=None):
         self.editing_time_depth_id=None
@@ -273,16 +295,16 @@ class WorkstationShell:
         for title,kind in [('井口坐标…','coordinates'),('井轨迹…','trajectory'),('井震对比曲线…','curves')]:
             self.action(imports,title,lambda k=kind:self.import_asset(k),guard=True)
         imports.addSeparator()
-        self.action(imports,'地震输入与单位…',lambda:self.show_page(0,1))
+        self.action(imports,'地震输入与单位…',lambda:self.show_page('well_curves','seismic'))
         data.addSeparator()
-        self.action(data,'层位文件管理…',lambda:self.show_page(0,2))
+        self.action(data,'层位文件管理…',lambda:self.show_page('well_curves','horizons'))
         self.action(data,'检查井数据与地震对应关系',lambda:w.start_task('audit',[]),guard=True)
-        self.action(results,'井曲线',lambda:self.show_page(0),'Ctrl+1')
-        self.action(results,'成果图表',lambda:self.show_page(4),'Ctrl+5')
+        self.action(results,'井曲线',lambda:self.show_page('well_curves'),'Ctrl+1')
+        self.action(results,'成果图表',lambda:self.show_page('charts'),'Ctrl+5')
         self.action(results,'井震曲线对比…',self.open_well_seismic)
         self.action(results,'提取井旁地震道…',self.open_well_extraction)
         self.action(results,'提取平面属性…',self.open_plane_extraction)
-        self.action(results,'地震切片',lambda:self.show_page(6),'Ctrl+6')
+        self.action(results,'地震切片',lambda:self.show_page('seismic_slices'),'Ctrl+6')
         self.action(results,'项目底图 Map',self.workspace.show_map,'Ctrl+M')
         windows=bar.addMenu('窗口(&W)')
         self.action(windows,'平铺绘图窗口',self.workspace.tile)
@@ -300,6 +322,8 @@ class WorkstationShell:
         self.auto_update_action.triggered.connect(self.toggle_auto_update_check)
         help_menu.addAction(self.auto_update_action)
         help_menu.addSeparator()
+        self.action(help_menu,'导出诊断包（含错误日志）…',self.export_diagnostic_package)
+        self.action(help_menu,'打开日志目录',self.open_logs_dir)
         self.action(help_menu,'打开用户数据与配置目录',self.open_user_data_dir)
         self.action(help_menu,'访问 GitHub 发布页',self.open_github_releases)
         view.addAction(self.project_dock.toggleViewAction());view.addAction(self.task_dock.toggleViewAction())
@@ -316,7 +340,7 @@ class WorkstationShell:
         self.action(toolbar,'平铺窗口',self.workspace.tile)
 
     def open_training(self,name):
-        self.w.algorithm.setCurrentIndex(self.w.algorithm.findData(name));self.show_page(1)
+        self.w.algorithm.setCurrentIndex(self.w.algorithm.findData(name));self.show_page('training')
 
     def open_well_seismic(self,well=''):
         from .well_seismic_dialog import WellSeismicDialog
@@ -463,7 +487,7 @@ class WorkstationShell:
         self.parameter_user_visible=visible;self.page_changed(self.w.pages.currentIndex())
 
     def reveal_parameters(self):
-        if self.w.pages.currentIndex() not in self.parameter_pages:self.show_page(6)
+        if self.w.pages.currentIndex() not in self.parameter_pages:self.show_page('seismic_slices')
         self.parameter_user_visible=True;self.parameter_action.setChecked(True);self.page_changed(self.w.pages.currentIndex())
 
     def well_matching_settings(self):
@@ -605,30 +629,35 @@ class WorkstationShell:
 
     def edit_seismic_source(self,record):
         if not record.get('extra_volume'):
-            self.show_page(0,1);return
+            self.show_page('well_curves','seismic');return
         entry=next((item for item in self.extra_volumes if item['path']==record['path']),None)
         if entry is None:return
         from .seismic_import import SeismicImportDialog
+        from .ui_style import cleanup_dialog
         initial=dict(headers={key:edit.value() for key,edit in self.w.header_edits.items()},time_convention=self.w.seismic_convention.currentText())
         initial.update(entry)
         dialog=SeismicImportDialog(self.w,self.w.project.resolve(entry['path']),initial)
-        if dialog.exec()==QDialog.DialogCode.Accepted:
-            entry.update(dialog.values())
-            self.w.invalidate_seismic_geometry()
-            self.refresh_tree()
-            for kind,edit in (('density',self.w.den_path),('impedance',self.w.ip_path)):
-                if edit.text().strip() and self.w.project.resolve(edit.text())==self.w.project.resolve(entry['path']):self.w.use_project_seismic_input(kind)
-            self.persist_workspace()
+        try:
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                entry.update(dialog.values())
+                self.w.invalidate_seismic_geometry()
+                self.refresh_tree()
+                for kind,edit in (('density',self.w.den_path),('impedance',self.w.ip_path)):
+                    if edit.text().strip() and self.w.project.resolve(edit.text())==self.w.project.resolve(entry['path']):self.w.use_project_seismic_input(kind)
+                self.persist_workspace()
+        finally:
+            cleanup_dialog(dialog)
 
     def assign_prediction_source(self,kind,path):
         self.w.refresh_project_seismic_inputs();choice=self.w.project_seismic_choices[kind]
         index=choice.findData(str(self.w.project.resolve(path)))
-        if index>=0:choice.setCurrentIndex(index);self.w.use_project_seismic_input(kind);self.show_page(5)
+        if index>=0:choice.setCurrentIndex(index);self.w.use_project_seismic_input(kind);self.show_page('seismic_prediction')
 
     def import_seismic(self):
         paths,_=QFileDialog.getOpenFileNames(self.w,'导入地震体用于底图与剖面',str(self.w.project.path.parent),'SEG-Y (*.sgy *.segy);;所有文件 (*)')
         if not paths:return
         from .seismic_import import SeismicImportDialog
+        from .ui_style import cleanup_dialog
         imported=[]
         for path in paths:
             target=str(Path(path).resolve())
@@ -636,9 +665,13 @@ class WorkstationShell:
             initial=dict(headers={key:edit.value() for key,edit in self.w.header_edits.items()},time_convention=self.w.seismic_convention.currentText())
             if existing:initial.update(existing)
             dialog=SeismicImportDialog(self.w,target,initial)
-            if dialog.exec()!=QDialog.DialogCode.Accepted:break
-            if existing is not None:existing.update(dialog.values())
-            else:self.extra_volumes.append(dialog.values())
+            try:
+                if dialog.exec()!=QDialog.DialogCode.Accepted:break
+                vals=dialog.values()
+            finally:
+                cleanup_dialog(dialog)
+            if existing is not None:existing.update(vals)
+            else:self.extra_volumes.append(vals)
             imported.append(target)
         if not imported:return
         self.signature=None;self.refresh_tree();self.workspace.show_map()
@@ -697,7 +730,20 @@ class WorkstationShell:
                 children.append(('1D盆地模拟',dict(page=9,basin_well=well['name'],basin_root=True,basin_section='',children=basin_children(well['name'],basin_wells[well['name']]))))
             for curve in well['curves']:
                 label=curve['name']+(' · 实测点' if curve.get('role')=='measurement' else ' · 时间域' if curve.get('axis_domain')=='time' else '')
-                children.append((label,dict(page=0,well=well['name'],curve=curve['name'],path=curve['path'])))
+                rec=dict(page=0,well=well['name'],curve=curve['name'],path=curve['path'])
+                if curve.get('role')=='prediction':
+                    is_pc=curve.get('column')=='pressure_coefficient'
+                    info_lines=[f"类型：机器学习预测{'压力系数' if is_pc else '压力'}（仅用于对比，不参与模型训练）"]
+                    if curve.get('model_name'):
+                        info_lines.append(f"来源模型：{curve['model_name']}")
+                    if is_pc and curve.get('fluid_density') is not None:
+                        info_lines.append(f"换算水密度：{curve['fluid_density']:g} g/cm³（g=9.8 m/s²）")
+                    if curve.get('evaluation_role_label'):
+                        info_lines.append(f"井角色：{curve['evaluation_role_label']}")
+                    if curve.get('result'):
+                        info_lines.append(f"成果目录：{curve['result']}")
+                    rec['details']='\n'.join(info_lines)
+                children.append((label,rec))
             for index,asset in enumerate(w.catalog.assets):
                 if well['name'] not in asset.get('wells',[asset.get('well_name','')]):continue
                 label={'curves':'剖面对比曲线','coordinates':'井口坐标','trajectory':'井轨迹'}[asset['kind']]
@@ -847,6 +893,14 @@ class WorkstationShell:
                 return
         self.w.status.setText('当前活动窗口不支持复制图件，请先点击一个绘图窗口。')
 
+    def on_tree_item_clicked(self,item,column=0):
+        # Single plain left-click on a well curve plots it immediately; Ctrl/Shift multi-select is preserved.
+        if QApplication.keyboardModifiers()!=Qt.KeyboardModifier.NoModifier:return
+        if len(self.tree.selectedItems())>1:return
+        record=dict(item.data(0,Qt.ItemDataRole.UserRole) or {})
+        if 'curve' in record:
+            self.open_record(record)
+
     def open_item(self,item,*_):
         record=dict(item.data(0,Qt.ItemDataRole.UserRole) or {})
         self.open_record(record)
@@ -939,7 +993,7 @@ class WorkstationShell:
             menu.addAction('设置转换公式…',lambda:self.open_time_depth('polynomial'))
             menu.addAction('查看 / 修改参数…',lambda:self.open_saved_time_depth(record['relation_id']) if record.get('relation_id') else self.open_time_depth())
             if record.get('relation_id'):
-                menu.addAction('用于地震预测',lambda:(self.w.seismic_time_depth_choice.setCurrentIndex(self.w.seismic_time_depth_choice.findData(record['relation_id'])),self.show_page(5)))
+                menu.addAction('用于地震预测',lambda:(self.w.seismic_time_depth_choice.setCurrentIndex(self.w.seismic_time_depth_choice.findData(record['relation_id'])),self.show_page('seismic_prediction')))
         if 'curve' in record:
             curves=[dict(selected.data(0,Qt.ItemDataRole.UserRole)) for selected in self.tree.selectedItems() if 'curve' in (selected.data(0,Qt.ItemDataRole.UserRole) or {})]
             if len(curves)>1:
@@ -949,6 +1003,9 @@ class WorkstationShell:
                 overlay=menu.addAction(f'叠加所选曲线（{len(curves)} 条）',lambda records=curves:self.plot_curve_objects(records,overlay=True))
                 overlay.setEnabled(len({entry['well'] for entry in curves})==1)
                 overlay.setToolTip('同井曲线叠加在一个图框；相同单位共用横轴，不同单位使用独立横轴。')
+                menu.addSeparator()
+            else:
+                menu.addAction('绘制该曲线',lambda rec=dict(record):self.open_record(rec))
                 menu.addSeparator()
         if record.get('group')=='井' or well:
             if record.get('group')=='井':
@@ -967,9 +1024,11 @@ class WorkstationShell:
             if well:
                 menu.addAction('应用时深关系…',lambda wname=well:self.apply_well_time_depth(wname))
                 menu.addAction('井震曲线对比…',lambda wname=well:self.open_well_seismic(wname))
-            menu.addSeparator();menu.addAction('选择训练井与曲线',lambda:self.show_page(1))
-            menu.addAction('批量井预测与验证',lambda:self.show_page(3));menu.addSeparator()
+            menu.addSeparator();menu.addAction('选择训练井与曲线',lambda:self.show_page('training'))
+            menu.addAction('批量井预测与验证',lambda:self.show_page('well_prediction'));menu.addSeparator()
             menu.addAction('传统压力预测',lambda wname=well:self.open_traditional_for_well(wname))
+            menu.addAction('测井岩石物理建模…',lambda wname=well:self.open_rock_physics_for_well(wname,tab='modeling'))
+            menu.addAction('储层与 AVO 分析…',lambda wname=well:self.open_rock_physics_for_well(wname,tab='avo'))
             menu.addAction('1D盆地模拟…',lambda wname=well:self.open_basin_for_well(wname))
             menu.addAction('井震空间匹配设置…',self.well_matching_settings)
         if record.get('group')=='1D盆地模拟':
@@ -977,9 +1036,9 @@ class WorkstationShell:
             menu.addAction('从 Excel 导入新盆模井…',self.import_basin_excel_as_well)
             menu.addAction('载入基准测试井样例',self.load_benchmark_basin_well)
             menu.addSeparator()
-            menu.addAction('打开 1D 盆地模拟工作台',lambda:self.show_page(9))
-            menu.addAction('默认物理参数设置…',lambda:(self.show_page(9),self.w.basin_modeling.open_default_parameters_dialog()))
-            menu.addAction('模型原理与计算过程查看…',lambda:(self.show_page(9),self.w.basin_modeling.open_model_principles_dialog()))
+            menu.addAction('打开 1D 盆地模拟工作台',lambda:self.show_page('basin_modeling'))
+            menu.addAction('默认物理参数设置…',lambda:(self.show_page('basin_modeling'),self.w.basin_modeling.open_default_parameters_dialog()))
+            menu.addAction('模型原理与计算过程查看…',lambda:(self.show_page('basin_modeling'),self.w.basin_modeling.open_model_principles_dialog()))
         if record.get('basin_well'):
             bw=record['basin_well'];sec=record.get('basin_section','')
             menu.addAction('打开 1D 盆地模拟',lambda wname=bw,s=sec:self.open_basin_for_well(wname,s))
@@ -988,7 +1047,7 @@ class WorkstationShell:
                 menu.addAction('重命名盆模井…',lambda wname=bw:self.rename_basin_well(wname))
         if record.get('group')=='地震输入':
             menu.addAction('导入地震体 SEG-Y…',self.import_seismic)
-            menu.addAction('预测属性与道头设置…',lambda:self.show_page(0,1))
+            menu.addAction('预测属性与道头设置…',lambda:self.show_page('well_curves','seismic'))
         if record.get('seismic_source'):
             menu.addAction('提取平面属性…',lambda:self.open_plane_extraction(record['path']))
             menu.addAction('显示底图 / 拉剖面',lambda:self.open_map_source(record['path']))
@@ -1012,8 +1071,8 @@ class WorkstationShell:
             menu.addAction('查看路径',lambda:QMessageBox.information(self.w,'对象路径',str(path)))
         if record.get('model'):
             menu.addAction('重命名…',lambda:self.rename_model(record['path']))
-            menu.addAction('用于井预测',lambda:self.select_model(record['path'],3))
-            menu.addAction('用于地震预测',lambda:self.select_model(record['path'],5))
+            menu.addAction('用于井预测',lambda:self.select_model(record['path'],'well_prediction'))
+            menu.addAction('用于地震预测',lambda:self.select_model(record['path'],'seismic_prediction'))
             menu.addAction('查看训练图表',lambda:self.open_model_charts(record['path']))
         if 'curve' in record:
             menu.addAction('曲线属性',lambda:self.curve_properties(record))
@@ -1025,7 +1084,7 @@ class WorkstationShell:
             action=menu.addAction(text,lambda:self.remove_reference(record));action.setEnabled(self.w.process is None)
 
     def open_model_charts(self,path):
-        try:self.w.charts.load_directory(self.w.project.resolve(path));self.show_page(4)
+        try:self.w.charts.load_directory(self.w.project.resolve(path));self.show_page('charts')
         except Exception as exc:QMessageBox.warning(self.w,'无法查看训练图表',str(exc))
 
     def model_paths(self):
@@ -1051,7 +1110,7 @@ class WorkstationShell:
             choice.blockSignals(True);choice.setCurrentIndex(max(0,choice.findData(current)));choice.blockSignals(False)
 
     def select_model(self,path,page):
-        edit=self.w.bundle_path if page==3 else self.w.seismic_bundle
+        edit=self.w.bundle_path if resolve_page(page)==PAGE_INDEX['well_prediction'] else self.w.seismic_bundle
         edit.setText(str(self.w.project.resolve(path)));self.show_page(page)
 
     def rename_model(self,path):
@@ -1071,26 +1130,52 @@ class WorkstationShell:
         self.signature=None;self.refresh_tree();self.w.status.setText('模型已重命名：'+name)
 
     def open_traditional_for_well(self,well):
-        self.show_page(7)
+        self.show_page('traditional')
         if well:self.w.traditional.analysis_well.setCurrentText(well)
 
+    def open_rock_physics_for_well(self,well='',tab='modeling'):
+        self.show_page('rock_physics')
+        rp=self.w.rock_physics
+        if well:
+            wf=rp.workflow
+            if wf.well.findText(well)<0:
+                wf.refresh_library()
+            idx=wf.well.findText(well)
+            if idx>=0:
+                wf.well.setCurrentIndex(idx)
+        if tab=='avo':
+            rp.workflow_tabs.setCurrentWidget(rp.reservoir_avo)
+            rp.reservoir_avo.refresh_available_sources()
+            if well:
+                # Prefer latest saved well rock physics result matching this well; fallback to live preview.
+                combo=rp.reservoir_avo.source_combo
+                chosen=0
+                for i in range(1,combo.count()):
+                    if well in combo.itemText(i):
+                        chosen=i
+                        break
+                combo.setCurrentIndex(chosen)
+                rp.reservoir_avo.load_selected_source()
+        else:
+            rp.workflow_tabs.setCurrentWidget(rp.workflow)
+
     def open_basin_for_well(self,well='',section=''):
-        self.show_page(9)
+        self.show_page('basin_modeling')
         if well:
             self.w.basin_modeling.open_well(well,section=section,create_if_missing=True)
         elif section:
             self.w.basin_modeling.select_section(section)
 
     def create_standalone_basin_well(self):
-        self.show_page(9)
+        self.show_page('basin_modeling')
         self.w.basin_modeling.create_new_well_interactive()
 
     def load_benchmark_basin_well(self):
-        self.show_page(9)
+        self.show_page('basin_modeling')
         self.w.basin_modeling.load_benchmark_preset()
 
     def import_basin_excel_as_well(self):
-        self.show_page(9)
+        self.show_page('basin_modeling')
         path,_=QFileDialog.getOpenFileName(self.w,'导入 1D 盆地模拟输入 Excel',str(self.w.project.path.parent),'Excel 文件 (*.xlsx *.xlsm)')
         if not path:return
         default_name=Path(path).stem
@@ -1114,7 +1199,7 @@ class WorkstationShell:
             QMessageBox.warning(self.w,'重命名失败',str(exc))
 
     def open_pressure_tools(self,path):
-        self.show_page(6);self.w.slices.result_dir.setText(str(self.w.project.resolve(path)));self.w.slices.load_result()
+        self.show_page('seismic_slices');self.w.slices.result_dir.setText(str(self.w.project.resolve(path)));self.w.slices.load_result()
 
     def plot_curve_objects(self,records,overlay=False):
         if not records:return
@@ -1126,10 +1211,10 @@ class WorkstationShell:
         curves={curve['name']:curve for curve in well['curves']};selected=list(dict.fromkeys(record['curve'] for record in records))
         if any(key not in curves for key in selected):
             QMessageBox.information(self.w,'曲线已更新','部分曲线已移除，请重新选择。');return
-        self.show_page(0);self.curve_viewer.show_curves(name,[curves[key] for key in selected],overlay=overlay)
+        self.show_page('well_curves');self.curve_viewer.show_curves(name,[curves[key] for key in selected],overlay=overlay)
 
     def interpolate_horizon_object(self,record):
-        self.show_page(6)
+        self.show_page('seismic_slices')
         if 'layer' in record:self.w.slices.open_horizon_interpolation(record['layer'])
         elif 'horizon' in record:
             config=dict(self.w.catalog.horizons[record['horizon']]);config['path']=str(self.w.project.resolve(config['path']))
@@ -1304,6 +1389,31 @@ class WorkstationShell:
                 worker.quit()
                 worker.wait(800)
             self.update_worker = None
+
+    def open_logs_dir(self):
+        from .crash_handler import logs_dir
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs_dir())))
+
+    def export_diagnostic_package(self):
+        from datetime import datetime
+        from .crash_handler import export_diagnostic_bundle
+        from . import __version__
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        default_name = f'PressurePrediction_v{__version__}_diag_{stamp}.zip'
+        start_dir = str(self.w.project.path.parent / default_name)
+        path, _ = QFileDialog.getSaveFileName(self.w, '导出诊断包（不含井曲线与地震数据）', start_dir, 'ZIP (*.zip)')
+        if not path:
+            return
+        try:
+            saved = export_diagnostic_bundle(path, window=self.w)
+            self.w.status.setText(f'已导出诊断包：{saved}')
+            QMessageBox.information(
+                self.w,
+                '诊断包已导出',
+                f'已生成不包含测井曲线与地震数据的诊断包：\n{saved}\n\n遇到问题时可将此压缩包发给维护者排查。',
+            )
+        except Exception as exc:
+            QMessageBox.warning(self.w, '导出诊断包失败', str(exc))
 
     def create_new_well(self):
         from .well_editors import NewWellDialog

@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .guo_overpressure import GuoOverpressureParams, PaleoPressurePoint
 from .kinetics import KINETIC_PRESETS, build_kinetic_presets, kinetic_presets_to_dict
 from .lithology import (
     BASINMOD_LITHOLOGIES,
@@ -66,9 +67,10 @@ def default_options() -> dict[str, Any]:
         "min_sublayers_per_fm": 4,
         "calibrate_present_thickness": True,
         "thickness_calib_tol_m": 0.15,
-        "thickness_calib_max_iter": 3,
+        "thickness_calib_max_iter": 5,
         "thermal_picard_iters": 3,
         "overpressure_target_formations": ["Es3", "Es4scs", "Es4scx"],
+        "guo_overpressure": GuoOverpressureParams().to_dict(),
     }
 
 
@@ -78,6 +80,7 @@ def default_rifting_episodes() -> list[dict[str, float]]:
             "rift_start_ma": 50.0,
             "rift_end_ma": 32.0,
             "beta": 1.35,
+            "present_hf_mw_m2": 42.15,
             "base_hf_mw_m2": 42.15,
             "litho_thickness_km": 125.0,
         }
@@ -106,6 +109,9 @@ def normalize_global_defaults(raw: dict[str, Any] | None) -> dict[str, Any]:
         base["kinetic_presets"] = kinetic_presets_to_dict(build_kinetic_presets(raw["kinetic_presets"]))
     if isinstance(raw.get("options"), dict):
         base["options"].update(raw["options"])
+    base["options"]["guo_overpressure"] = GuoOverpressureParams.from_dict(
+        base["options"].get("guo_overpressure")
+    ).to_dict()
     return base
 
 
@@ -163,6 +169,7 @@ def benchmark_test_well_payload(global_defaults: dict[str, Any] | None = None) -
             {"tvd_m": 3431.179489, "ro": 0.73},
         ],
         "observed_bht": [],
+        "paleo_pressure_points": [],
         "options": deepcopy(defaults["options"]),
         "lithology_library": deepcopy(defaults["lithology_library"]),
         "fluid_constants": deepcopy(defaults["fluid_constants"]),
@@ -192,6 +199,7 @@ def blank_well_payload(well_name: str, global_defaults: dict[str, Any] | None = 
         ],
         "observed_ro": [],
         "observed_bht": [],
+        "paleo_pressure_points": [],
         "options": opts,
         "lithology_library": deepcopy(defaults["lithology_library"]),
         "fluid_constants": deepcopy(defaults["fluid_constants"]),
@@ -383,6 +391,13 @@ def normalize_payload(payload: dict[str, Any] | None, global_defaults: dict[str,
         if isinstance(payload.get("kinetic_presets"), dict)
         else deepcopy(defaults["kinetic_presets"])
     )
+    paleo_pts: list[dict[str, Any]] = []
+    for raw_pt in payload.get("paleo_pressure_points") or []:
+        if isinstance(raw_pt, Mapping) if False else isinstance(raw_pt, dict):
+            try:
+                paleo_pts.append(PaleoPressurePoint.from_dict(raw_pt).to_dict())
+            except Exception:
+                continue
     return {
         "well_name": str(payload.get("well_name") or "未命名井").strip() or "未命名井",
         "events": deepcopy(payload.get("events", [])),
@@ -390,6 +405,7 @@ def normalize_payload(payload: dict[str, Any] | None, global_defaults: dict[str,
         "heat_flow_history": deepcopy(payload.get("heat_flow_history", [])),
         "observed_ro": deepcopy(payload.get("observed_ro", [])),
         "observed_bht": deepcopy(payload.get("observed_bht", [])),
+        "paleo_pressure_points": paleo_pts,
         "surface_temp_history": deepcopy(payload.get("surface_temp_history", [])),
         "gradient_history": deepcopy(payload.get("gradient_history", [])),
         "rifting_episodes": deepcopy(payload.get("rifting_episodes") or default_rifting_episodes()),
@@ -587,6 +603,10 @@ def build_model_config(
         gradient_values_c_per_100m=grad_vals,
         rifting_episodes=deepcopy(data.get("rifting_episodes") or default_rifting_episodes()),
         enable_oil_cracking=bool(opts.get("enable_oil_cracking", True)),
+        guo_overpressure=GuoOverpressureParams.from_dict(opts.get("guo_overpressure")),
+        paleo_pressure_points=[
+            PaleoPressurePoint.from_dict(pt) for pt in (data.get("paleo_pressure_points") or []) if isinstance(pt, dict)
+        ],
     )
     return config, obs_tvd, obs_ro, source_specs
 
@@ -617,7 +637,7 @@ def estimate_present_hf_from_bht(payload: dict[str, Any]) -> dict[str, float]:
         for _ in range(n_sub):
             z_mid = z_cursor + 0.5 * sub_dz
             z_cursor += sub_dz
-            phi_val = float(np.clip(lith.phi0 * np.exp(-(lith.compaction_k / 1000.0) * z_mid), 0.01, 0.90))
+            phi_val = float(np.clip(lith.phi0 * np.exp(-(lith.compaction_k / 1000.0) * z_mid), 0.01, 0.90)) if lith.phi0 > 1e-6 else 0.0
             dz_list.append(sub_dz)
             phi_list.append(phi_val)
             rho_list.append(lith.rho_matrix)
@@ -784,6 +804,12 @@ def save_simulation_npz(
         "present_hydro_mpa": result.present_hydro_mpa,
         "present_litho_mpa": result.present_litho_mpa,
         "present_pc": result.present_pc,
+        "present_op_guo_mpa": result.present_op_guo_mpa,
+        "present_pp_guo_mpa": result.present_pp_guo_mpa,
+        "present_pc_guo": result.present_pc_guo,
+        "present_op_guo_unconstrained_mpa": result.present_op_guo_unconstrained_mpa,
+        "present_pp_guo_unconstrained_mpa": result.present_pp_guo_unconstrained_mpa,
+        "present_pc_guo_unconstrained": result.present_pc_guo_unconstrained,
         "present_formation_idx": result.present_formation_idx,
         "obs_tvd": obs_tvd,
         "obs_ro": obs_ro,
@@ -800,6 +826,12 @@ def save_simulation_npz(
         ("snapshot_op_total_mpa", "snap_op_total"),
         ("snapshot_pp_mpa", "snap_pp"),
         ("snapshot_pc", "snap_pc"),
+        ("snapshot_op_guo_mpa", "snap_op_guo"),
+        ("snapshot_pp_guo_mpa", "snap_pp_guo"),
+        ("snapshot_pc_guo", "snap_pc_guo"),
+        ("snapshot_op_guo_unconstrained_mpa", "snap_op_guo_unc"),
+        ("snapshot_pp_guo_unconstrained_mpa", "snap_pp_guo_unc"),
+        ("snapshot_pc_guo_unconstrained", "snap_pc_guo_unc"),
     ):
         _pack_snapshots(key, getattr(result, attr), store)
 
@@ -812,6 +844,8 @@ def save_simulation_npz(
         "oil_expelled_mg_g_toc", "gas_expelled_mg_g_toc",
         "overpressure_comp_mpa", "overpressure_total_mpa",
         "pore_pressure_mpa", "hydrostatic_mpa", "lithostatic_mpa", "pressure_coeff",
+        "overpressure_guo_mpa", "pore_pressure_guo_mpa", "pressure_coeff_guo",
+        "overpressure_guo_unconstrained_mpa", "pore_pressure_guo_unconstrained_mpa", "pressure_coeff_guo_unconstrained",
     )
     for idx, fm in enumerate(result.formation_names):
         trc = result.horizon_traces[fm]
@@ -849,20 +883,47 @@ def load_simulation_bundle(run_dir: str | Path) -> tuple[dict[str, Any], BasinSi
             "oil_gen_mg_g_toc", "gas_gen_mg_g_toc", "sec_gas_mg_g_toc",
             "oil_gen_rate_mg_g_toc_ma", "gas_gen_rate_mg_g_toc_ma",
             "oil_expelled_mg_g_toc", "gas_expelled_mg_g_toc",
+            "overpressure_guo_mpa", "pore_pressure_guo_mpa", "pressure_coeff_guo",
+            "overpressure_guo_unconstrained_mpa", "pore_pressure_guo_unconstrained_mpa", "pressure_coeff_guo_unconstrained",
         )
         traces: dict[str, HorizonTrace] = {}
         for idx, fm in enumerate(formation_names):
             kwargs = {field: np.array(data[f"trc_{idx}_{field}"], dtype=float) for field in trace_fields}
             for field in opt_oil_gas_fields:
                 k = f"trc_{idx}_{field}"
-                kwargs[field] = np.array(data[k], dtype=float) if k in data else np.zeros_like(ages_ma)
+                if k in data:
+                    kwargs[field] = np.array(data[k], dtype=float)
+                elif field == "pore_pressure_guo_mpa":
+                    kwargs[field] = kwargs["hydrostatic_mpa"].copy()
+                elif field == "pressure_coeff_guo":
+                    kwargs[field] = np.ones_like(ages_ma)
+                elif field == "overpressure_guo_unconstrained_mpa":
+                    kwargs[field] = kwargs["overpressure_guo_mpa"].copy()
+                elif field == "pore_pressure_guo_unconstrained_mpa":
+                    kwargs[field] = kwargs["pore_pressure_guo_mpa"].copy()
+                elif field == "pressure_coeff_guo_unconstrained":
+                    kwargs[field] = kwargs["pressure_coeff_guo"].copy()
+                else:
+                    kwargs[field] = np.zeros_like(ages_ma)
             traces[fm] = HorizonTrace(name=fm, ages_ma=ages_ma, **kwargs)
+
+        snap_depths = _unpack_snapshots("snap_depths", data)
+        snap_op_guo = _unpack_snapshots("snap_op_guo", data) if "snap_op_guo_lengths" in data else [np.zeros_like(z) for z in snap_depths]
+        snap_pp_guo = _unpack_snapshots("snap_pp_guo", data) if "snap_pp_guo_lengths" in data else _unpack_snapshots("snap_pp", data)
+        snap_pc_guo = _unpack_snapshots("snap_pc_guo", data) if "snap_pc_guo_lengths" in data else [np.ones_like(z) for z in snap_depths]
+        snap_op_guo_unc = _unpack_snapshots("snap_op_guo_unc", data) if "snap_op_guo_unc_lengths" in data else snap_op_guo
+        snap_pp_guo_unc = _unpack_snapshots("snap_pp_guo_unc", data) if "snap_pp_guo_unc_lengths" in data else snap_pp_guo
+        snap_pc_guo_unc = _unpack_snapshots("snap_pc_guo_unc", data) if "snap_pc_guo_unc_lengths" in data else snap_pc_guo
+        present_hydro = np.array(data["present_hydro_mpa"], dtype=float)
+        present_op_guo = np.array(data["present_op_guo_mpa"], dtype=float) if "present_op_guo_mpa" in data else np.zeros_like(present_hydro)
+        present_pp_guo = np.array(data["present_pp_guo_mpa"], dtype=float) if "present_pp_guo_mpa" in data else present_hydro.copy()
+        present_pc_guo = np.array(data["present_pc_guo"], dtype=float) if "present_pc_guo" in data else np.ones_like(present_hydro)
 
         result = BasinSimulationResult(
             ages_ma=ages_ma,
             formation_names=formation_names,
             horizon_traces=traces,
-            snapshot_depths_m=_unpack_snapshots("snap_depths", data),
+            snapshot_depths_m=snap_depths,
             snapshot_temps_c=_unpack_snapshots("snap_temps", data),
             snapshot_ro=_unpack_snapshots("snap_ro", data),
             snapshot_phi=_unpack_snapshots("snap_phi", data),
@@ -878,11 +939,25 @@ def load_simulation_bundle(run_dir: str | Path) -> tuple[dict[str, Any], BasinSi
             present_op_comp_mpa=np.array(data["present_op_comp_mpa"], dtype=float),
             present_op_total_mpa=np.array(data["present_op_total_mpa"], dtype=float),
             present_pp_mpa=np.array(data["present_pp_mpa"], dtype=float),
-            present_hydro_mpa=np.array(data["present_hydro_mpa"], dtype=float),
+            present_hydro_mpa=present_hydro,
             present_litho_mpa=np.array(data["present_litho_mpa"], dtype=float),
             present_pc=np.array(data["present_pc"], dtype=float),
             present_formation_idx=np.array(data["present_formation_idx"], dtype=int),
             present_thickness_check=list(summary.get("thickness_check", [])),
+            snapshot_op_guo_mpa=snap_op_guo,
+            snapshot_pp_guo_mpa=snap_pp_guo,
+            snapshot_pc_guo=snap_pc_guo,
+            snapshot_op_guo_unconstrained_mpa=snap_op_guo_unc,
+            snapshot_pp_guo_unconstrained_mpa=snap_pp_guo_unc,
+            snapshot_pc_guo_unconstrained=snap_pc_guo_unc,
+            present_op_guo_mpa=present_op_guo,
+            present_pp_guo_mpa=present_pp_guo,
+            present_pc_guo=present_pc_guo,
+            present_op_guo_unconstrained_mpa=np.array(data["present_op_guo_unconstrained_mpa"], dtype=float) if "present_op_guo_unconstrained_mpa" in data else present_op_guo.copy(),
+            present_pp_guo_unconstrained_mpa=np.array(data["present_pp_guo_unconstrained_mpa"], dtype=float) if "present_pp_guo_unconstrained_mpa" in data else present_pp_guo.copy(),
+            present_pc_guo_unconstrained=np.array(data["present_pc_guo_unconstrained"], dtype=float) if "present_pc_guo_unconstrained" in data else present_pc_guo.copy(),
+            paleo_pressure_diagnostics=list(summary.get("paleo_pressure_diagnostics", [])),
+            guo_meta=dict(summary.get("guo_meta", {})),
         )
         obs_tvd = np.array(data["obs_tvd"], dtype=float)
         obs_ro = np.array(data["obs_ro"], dtype=float)
@@ -1061,10 +1136,14 @@ def run_basin_job(
             "formation", "depth_m", "temp_c", "easy_ro_pct", "porosity_frac",
             "k_bulk_w_mk", "overpressure_comp_mpa", "overpressure_total_mpa",
             "pore_pressure_mpa", "hydrostatic_mpa", "lithostatic_mpa", "pressure_coeff",
+            "overpressure_guo_mpa", "pore_pressure_guo_mpa", "pressure_coeff_guo",
         ])
         for i in range(len(res.present_depth_m)):
             fm_idx = int(res.present_formation_idx[i])
             fm_name = res.formation_names[fm_idx] if 0 <= fm_idx < len(res.formation_names) else ""
+            op_g = res.present_op_guo_mpa[i] if i < len(res.present_op_guo_mpa) else 0.0
+            pp_g = res.present_pp_guo_mpa[i] if i < len(res.present_pp_guo_mpa) else res.present_hydro_mpa[i]
+            pc_g = res.present_pc_guo[i] if i < len(res.present_pc_guo) else 1.0
             writer.writerow([
                 fm_name,
                 f"{res.present_depth_m[i]:.4f}",
@@ -1078,6 +1157,9 @@ def run_basin_job(
                 f"{res.present_hydro_mpa[i]:.5f}",
                 f"{res.present_litho_mpa[i]:.5f}",
                 f"{res.present_pc[i]:.5f}",
+                f"{op_g:.5f}",
+                f"{pp_g:.5f}",
+                f"{pc_g:.5f}",
             ])
 
     evo_csv = out_dir / "horizon_evolution.csv"
@@ -1092,12 +1174,18 @@ def run_basin_job(
             "oil_expelled_mg_g_toc", "gas_expelled_mg_g_toc",
             "overpressure_comp_mpa", "overpressure_total_mpa",
             "pore_pressure_mpa", "hydrostatic_mpa", "lithostatic_mpa", "pressure_coeff",
+            "overpressure_guo_mpa", "pore_pressure_guo_mpa", "pressure_coeff_guo",
+            "overpressure_guo_unconstrained_mpa",
         ])
         for fm in res.formation_names:
             trc = res.horizon_traces[fm]
             for i in range(len(trc.ages_ma)):
                 if not np.isfinite(trc.depth_mid_m[i]):
                     continue
+                op_g = trc.overpressure_guo_mpa[i] if i < len(trc.overpressure_guo_mpa) else 0.0
+                pp_g = trc.pore_pressure_guo_mpa[i] if i < len(trc.pore_pressure_guo_mpa) else trc.hydrostatic_mpa[i]
+                pc_g = trc.pressure_coeff_guo[i] if i < len(trc.pressure_coeff_guo) else 1.0
+                op_gu = trc.overpressure_guo_unconstrained_mpa[i] if i < len(trc.overpressure_guo_unconstrained_mpa) else op_g
                 writer.writerow([
                     fm,
                     f"{trc.ages_ma[i]:.4f}",
@@ -1125,6 +1213,43 @@ def run_basin_job(
                     f"{trc.hydrostatic_mpa[i]:.4f}",
                     f"{trc.lithostatic_mpa[i]:.4f}",
                     f"{trc.pressure_coeff[i]:.4f}",
+                    f"{op_g:.4f}",
+                    f"{pp_g:.4f}",
+                    f"{pc_g:.4f}",
+                    f"{op_gu:.4f}",
+                ])
+
+    paleo_csv_name = ""
+    if res.paleo_pressure_diagnostics:
+        paleo_csv = out_dir / "paleo_pressure_diagnostics.csv"
+        paleo_csv_name = paleo_csv.name
+        with paleo_csv.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "formation", "age_ma", "end_age_ma", "role", "value_kind", "input_value",
+                "target_pp_mpa", "pre_pp_mpa", "post_pp_mpa", "residual_mpa",
+                "triggered", "trigger_count", "expelled_oil_mg_g_toc", "expelled_gas_mg_g_toc",
+                "status", "message", "note",
+            ])
+            for rec in res.paleo_pressure_diagnostics:
+                writer.writerow([
+                    rec.get("formation", ""),
+                    rec.get("age_ma", ""),
+                    "" if rec.get("end_age_ma") is None else rec.get("end_age_ma"),
+                    rec.get("role", ""),
+                    rec.get("value_kind", ""),
+                    rec.get("value", ""),
+                    "" if rec.get("target_pp_mpa") is None else rec.get("target_pp_mpa"),
+                    "" if rec.get("pre_pp_mpa") is None else rec.get("pre_pp_mpa"),
+                    "" if rec.get("post_pp_mpa") is None else rec.get("post_pp_mpa"),
+                    "" if rec.get("residual_mpa") is None else rec.get("residual_mpa"),
+                    rec.get("triggered", False),
+                    rec.get("trigger_count", 0),
+                    rec.get("expelled_oil_mg_g_toc", 0.0),
+                    rec.get("expelled_gas_mg_g_toc", 0.0),
+                    rec.get("status", ""),
+                    rec.get("message", ""),
+                    rec.get("note", ""),
                 ])
 
     ro_cal = _eval_ro_metrics(res, obs_tvd, obs_ro)
@@ -1236,6 +1361,9 @@ def run_basin_job(
         idx_pk = int(np.nanargmax(trc.overpressure_total_mpa))
         peak_total = float(trc.overpressure_total_mpa[idx_pk])
         peak_comp = float(trc.overpressure_comp_mpa[idx_pk])
+        peak_guo = float(np.nanmax(trc.overpressure_guo_mpa)) if len(trc.overpressure_guo_mpa) and np.any(np.isfinite(trc.overpressure_guo_mpa)) else 0.0
+        present_guo = float(trc.overpressure_guo_mpa[-1]) if len(trc.overpressure_guo_mpa) and np.isfinite(trc.overpressure_guo_mpa[-1]) else 0.0
+        present_pc_guo = float(trc.pressure_coeff_guo[-1]) if len(trc.pressure_coeff_guo) and np.isfinite(trc.pressure_coeff_guo[-1]) else 1.0
         op_summary.append({
             "formation": fm,
             "peak_overpressure_mpa": peak_total,
@@ -1244,6 +1372,9 @@ def run_basin_job(
             "peak_hc_increment_mpa": float(peak_total - peak_comp),
             "present_overpressure_mpa": float(trc.overpressure_total_mpa[-1]),
             "present_pressure_coeff": float(trc.pressure_coeff[-1]),
+            "peak_guo_overpressure_mpa": peak_guo,
+            "present_guo_overpressure_mpa": present_guo,
+            "present_guo_pressure_coeff": present_pc_guo,
         })
 
     summary: dict[str, Any] = {
@@ -1273,11 +1404,14 @@ def run_basin_job(
         "bht_calibration": bht_cal,
         "source_rock_summary": source_summary,
         "overpressure_summary": op_summary,
+        "paleo_pressure_diagnostics": res.paleo_pressure_diagnostics,
+        "guo_meta": res.guo_meta,
         "files": {
             "summary_json": "summary.json",
             "present_profile_csv": present_csv.name,
             "horizon_evolution_csv": evo_csv.name,
             "ro_calibration_csv": ro_csv_name,
+            "paleo_pressure_diagnostics_csv": paleo_csv_name,
             "simulation_data_npz": "simulation_data.npz",
             "figures": generated_figures,
         },

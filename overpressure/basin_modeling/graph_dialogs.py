@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -184,7 +185,7 @@ class BurialHistoryDialog(QDialog):
 
 
 class XvsTimeDialog(QDialog):
-    """BasinMod 1-D X vs. Time graph setup dialog (Image 4 style)."""
+    """BasinMod 1-D X vs. Time graph setup dialog supporting layer or present-day depth tracking."""
 
     def __init__(
         self,
@@ -192,26 +193,47 @@ class XvsTimeDialog(QDialog):
         default_formation: str | None = None,
         initial: dict[str, Any] | None = None,
         parent: QWidget | None = None,
+        *,
+        formation_depths: dict[str, tuple[float, float]] | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("参数随时间变化绘图设置 (X vs. Time)")
-        self.resize(700, 520)
+        self.resize(740, 560)
         self._formation_names = list(formation_names)
         self._default_formation = default_formation or (formation_names[-1] if formation_names else "")
+        self._formation_depths: dict[str, tuple[float, float]] = dict(formation_depths or {})
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
 
-        root.addWidget(QLabel("选择层位 (Formation name)："))
+        # Explicit, unmissable tracking mode switch (Formation vs Present-Day Depth)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(12)
+        self.mode_fm_radio = QRadioButton("按层位追踪 (Formation)")
+        self.mode_depth_radio = QRadioButton("按现今深度追踪 (Present TVD)：")
+        self.mode_fm_radio.setChecked(True)
+        self.spec_depth_spin = QDoubleSpinBox()
+        self.spec_depth_spin.setRange(0.0, 15000.0)
+        self.spec_depth_spin.setDecimals(1)
+        self.spec_depth_spin.setSuffix(" m")
+        self.spec_depth_spin.setMinimumWidth(110)
+        self.spec_depth_spin.setValue(3000.0)
+        self.depth_match_label = QLabel("")
+        self.depth_match_label.setStyleSheet("color: #2563EB; font-size: 12px;")
+        mode_row.addWidget(self.mode_fm_radio)
+        mode_row.addWidget(self.mode_depth_radio)
+        mode_row.addWidget(self.spec_depth_spin)
+        mode_row.addWidget(self.depth_match_label, 1)
+        root.addLayout(mode_row)
+
         self.fm_list = QListWidget()
         self.fm_list.setStyleSheet(COMPACT_LIST_QSS)
-        self.fm_list.setMaximumHeight(150)
-        spec_item = QListWidgetItem("指定深度 (Specified Depth)")
-        spec_item.setData(Qt.ItemDataRole.UserRole, "__SPECIFIED_DEPTH__")
-        self.fm_list.addItem(spec_item)
+        self.fm_list.setMaximumHeight(140)
         for name in self._formation_names:
-            it = QListWidgetItem(name)
+            rng = self._formation_depths.get(name)
+            label = f"{name}  ({rng[0]:g} ~ {rng[1]:g} m)" if rng is not None else name
+            it = QListWidgetItem(label)
             it.setData(Qt.ItemDataRole.UserRole, name)
             self.fm_list.addItem(it)
         root.addWidget(self.fm_list)
@@ -243,19 +265,12 @@ class XvsTimeDialog(QDialog):
 
         # Bottom key options
         opt_row1 = QHBoxLayout()
-        opt_row1.addWidget(QLabel("层位位置 (Show formation)："))
+        opt_row1.addWidget(QLabel("层位内位置 (Show formation)："))
         self.pos_combo = QComboBox()
         for label, key in (("顶界 Top", "top"), ("中部 Middle", "middle"), ("底界 Bottom", "bottom")):
             self.pos_combo.addItem(label, key)
         opt_row1.addWidget(self.pos_combo)
-
-        opt_row1.addSpacing(12)
-        opt_row1.addWidget(QLabel("指定深度 (m)："))
-        self.spec_depth_spin = QDoubleSpinBox()
-        self.spec_depth_spin.setRange(0.0, 15000.0)
-        self.spec_depth_spin.setDecimals(1)
-        self.spec_depth_spin.setValue(3000.0)
-        opt_row1.addWidget(self.spec_depth_spin)
+        opt_row1.addStretch()
         root.addLayout(opt_row1)
 
         opt_row2 = QHBoxLayout()
@@ -284,7 +299,9 @@ class XvsTimeDialog(QDialog):
         root.addLayout(footer)
 
         self.all_vars_list.itemSelectionChanged.connect(self._sync_selected_preview)
-        self.fm_list.currentItemChanged.connect(self._sync_depth_enable)
+        self.mode_fm_radio.toggled.connect(self._sync_depth_enable)
+        self.mode_depth_radio.toggled.connect(self._sync_depth_enable)
+        self.spec_depth_spin.valueChanged.connect(self._update_depth_match_hint)
         self.draw_btn.clicked.connect(self._on_accept)
         self.reset_btn.clicked.connect(self.reset_defaults)
         self.cancel_btn.clicked.connect(self.reject)
@@ -297,25 +314,45 @@ class XvsTimeDialog(QDialog):
         for it in self.all_vars_list.selectedItems():
             self.selected_vars_list.addItem(it.text())
 
+    def _update_depth_match_hint(self) -> None:
+        if not self._formation_depths:
+            self.depth_match_label.setText("")
+            return
+        z = self.spec_depth_spin.value()
+        for fm_n, (z0, z1) in self._formation_depths.items():
+            if z0 - 1e-6 <= z <= z1 + 1e-6:
+                self.depth_match_label.setText(f"→ 位于 {fm_n} ({z0:g}~{z1:g} m)")
+                return
+        max_z = max((z1 for _, z1 in self._formation_depths.values()), default=0.0)
+        self.depth_match_label.setText(f"（超出井底 {max_z:g} m）" if z > max_z else "")
+
     def _sync_depth_enable(self, *_args) -> None:
-        cur = self.fm_list.currentItem()
-        is_spec = cur is not None and cur.data(Qt.ItemDataRole.UserRole) == "__SPECIFIED_DEPTH__"
+        is_spec = self.mode_depth_radio.isChecked()
         self.spec_depth_spin.setEnabled(is_spec)
+        self.fm_list.setEnabled(not is_spec)
         self.pos_combo.setEnabled(not is_spec)
+        self.depth_match_label.setVisible(is_spec)
+        if is_spec:
+            self._update_depth_match_hint()
 
     def reset_defaults(self) -> None:
         self.apply_options({})
 
     def apply_options(self, opts: dict[str, Any]) -> None:
         target_fm = str(opts.get("formation") or self._default_formation)
+        is_spec = target_fm == "__SPECIFIED_DEPTH__"
+        self.mode_depth_radio.setChecked(is_spec)
+        self.mode_fm_radio.setChecked(not is_spec)
+
         found = False
+        match_name = self._default_formation if is_spec else target_fm
         for i in range(self.fm_list.count()):
             it = self.fm_list.item(i)
-            if it.data(Qt.ItemDataRole.UserRole) == target_fm:
+            if it.data(Qt.ItemDataRole.UserRole) == match_name:
                 self.fm_list.setCurrentRow(i)
                 found = True
                 break
-        if not found and self.fm_list.count() > 1:
+        if not found and self.fm_list.count() > 0:
             self.fm_list.setCurrentRow(self.fm_list.count() - 1)
 
         chosen_vars = set(opts.get("variables") or ["oil_gen_rate", "gas_gen_rate", "ro"])
@@ -328,15 +365,22 @@ class XvsTimeDialog(QDialog):
 
         pos = str(opts.get("position", "middle")).lower()
         self.pos_combo.setCurrentIndex(max(0, self.pos_combo.findData(pos)))
-        self.spec_depth_spin.setValue(float(opts.get("specified_depth_m") or 3000.0))
+        default_z = 3000.0
+        if self._default_formation in self._formation_depths:
+            z0, z1 = self._formation_depths[self._default_formation]
+            default_z = round(0.5 * (z0 + z1), 1)
+        self.spec_depth_spin.setValue(float(opts.get("specified_depth_m") or default_z))
         self.overlay_cb.setChecked(bool(opts.get("overlay_curves", True)))
         self.mat_win_cb.setChecked(bool(opts.get("show_maturity_windows", True)))
         self.fm_label_cb.setChecked(bool(opts.get("show_formation_labels", True)))
         self._sync_depth_enable()
 
     def options(self) -> dict[str, Any]:
-        cur = self.fm_list.currentItem()
-        fm = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else self._default_formation
+        if self.mode_depth_radio.isChecked():
+            fm = "__SPECIFIED_DEPTH__"
+        else:
+            cur = self.fm_list.currentItem()
+            fm = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else self._default_formation
         variables = [it.data(Qt.ItemDataRole.UserRole) for it in self.all_vars_list.selectedItems()]
         return {
             "formation": fm,
@@ -680,9 +724,15 @@ class BasinCustomGraphView(QWidget):
         out_dpi = int(dpi or self.plot_style.dpi or 300)
         fig = self.canvas.figure if (self.current_figure is not None and self.canvas.figure.axes) else self.build_figure(dpi=out_dpi)
         old_dpi = fig.dpi
+        old_size = tuple(fig.get_size_inches())
         try:
+            w_cm = float(getattr(self.plot_style, "width_cm", 0) or 0)
+            h_cm = float(getattr(self.plot_style, "height_cm", 0) or 0)
+            if w_cm > 0 and h_cm > 0:
+                fig.set_size_inches(w_cm / 2.54, h_cm / 2.54, forward=False)
             fig.savefig(path, dpi=out_dpi)
         finally:
+            fig.set_size_inches(old_size[0], old_size[1], forward=False)
             fig.set_dpi(old_dpi)
             self.canvas.draw_idle()
         return path

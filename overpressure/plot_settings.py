@@ -12,8 +12,9 @@ from typing import Callable
 import weakref
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QMimeData, Qt
+from PySide6.QtCore import QByteArray, QMimeData, QSize, Qt
 from PySide6.QtGui import QFontDatabase, QImage
+from matplotlib.backends.backend_qtagg import NavigationToolbar2QT
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -659,6 +660,8 @@ def register_plot_style_target(owner: object, method_name: str) -> None:
 
 def apply_style_to_all_open_plots(style: FigureStyle) -> int:
     """Broadcast font/sizes/grid/DPI to every registered open plotting widget (preserving each plot's own title)."""
+    from shiboken6 import isValid
+
     broadcast = replace(style, title="")
     alive: list[tuple[weakref.ReferenceType, str]] = []
     updated_count = 0
@@ -666,15 +669,13 @@ def apply_style_to_all_open_plots(style: FigureStyle) -> int:
         obj = ref()
         if obj is None:
             continue
+        if isinstance(obj, QWidget) and not isValid(obj):
+            continue
         alive.append((ref, mname))
         applier = getattr(obj, mname, None)
         if not callable(applier):
             continue
         try:
-            # Skip hidden/empty widgets cleanly without errors
-            if isinstance(obj, QWidget):
-                # Check if C++ object is still alive
-                _ = obj.objectName()
             applier(replace(broadcast))
             updated_count += 1
         except RuntimeError:
@@ -772,13 +773,13 @@ class HoverDataCursor:
         status_callback: Callable[[str], None] | None = None,
         value_provider: Callable[[object, float, float], str | None] | None = None,
     ):
-        self.canvas = canvas
+        self._canvas_ref = weakref.ref(canvas)
         self.status_callback = status_callback
         self.value_provider = value_provider
-        self.badge = QLabel(canvas)
-        self.badge.setObjectName("plotHoverBadge")
-        self.badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.badge.setStyleSheet(
+        badge = QLabel(canvas)
+        badge.setObjectName("plotHoverBadge")
+        badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        badge.setStyleSheet(
             "QLabel#plotHoverBadge {"
             "  background-color: rgba(15, 23, 42, 212);"
             "  color: #F8FAFC;"
@@ -788,19 +789,46 @@ class HoverDataCursor:
             "  font-size: 11px;"
             "}"
         )
-        self.badge.hide()
+        badge.hide()
+        self._badge_ref = weakref.ref(badge)
         self._move_cid = canvas.mpl_connect("motion_notify_event", self._on_move)
         self._leave_cid = canvas.mpl_connect("axes_leave_event", self._on_leave)
         self._fig_leave_cid = canvas.mpl_connect("figure_leave_event", self._on_leave)
 
+    @property
+    def canvas(self):
+        return self._canvas_ref()
+
+    @property
+    def badge(self):
+        return self._badge_ref()
+
+    def detach(self) -> None:
+        canvas = self._canvas_ref()
+        if canvas is not None:
+            for attr in ("_move_cid", "_leave_cid", "_fig_leave_cid"):
+                cid = getattr(self, attr, None)
+                if cid is not None:
+                    try:
+                        canvas.mpl_disconnect(cid)
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
+
     def _on_move(self, event) -> None:
+        from shiboken6 import isValid
+
+        canvas = self._canvas_ref()
+        badge = self._badge_ref()
+        if canvas is None or badge is None or not isValid(canvas) or not isValid(badge):
+            return
         ax = getattr(event, "inaxes", None)
         if ax is None or event.xdata is None or event.ydata is None or ax.get_label() == "<colorbar>":
-            self.badge.hide()
+            badge.hide()
             return
         x, y = float(event.xdata), float(event.ydata)
         if not (np.isfinite(x) and np.isfinite(y)):
-            self.badge.hide()
+            badge.hide()
             return
         text = None
         if self.value_provider is not None:
@@ -816,14 +844,14 @@ class HoverDataCursor:
             if z_val is not None:
                 parts.append(f"值: {z_val:.4g}")
             text = "  |  ".join(parts)
-        self.badge.setText(text)
-        self.badge.adjustSize()
+        badge.setText(text)
+        badge.adjustSize()
         margin = 8
-        bx = max(margin, self.canvas.width() - self.badge.width() - margin)
+        bx = max(margin, canvas.width() - badge.width() - margin)
         by = margin
-        self.badge.move(bx, by)
-        self.badge.show()
-        self.badge.raise_()
+        badge.move(bx, by)
+        badge.show()
+        badge.raise_()
         if self.status_callback is not None:
             try:
                 self.status_callback(text)
@@ -831,7 +859,11 @@ class HoverDataCursor:
                 pass
 
     def _on_leave(self, _event=None) -> None:
-        self.badge.hide()
+        from shiboken6 import isValid
+
+        badge = self._badge_ref()
+        if badge is not None and isValid(badge):
+            badge.hide()
 
 
 def install_hover_cursor(
@@ -844,3 +876,114 @@ def install_hover_cursor(
     cursor = HoverDataCursor(canvas, status_callback=status_callback, value_provider=value_provider)
     canvas._hover_cursor = cursor
     return cursor
+
+
+class UnifiedPlotToolbar(NavigationToolbar2QT):
+    """Single compact plot toolbar combining Matplotlib pan/zoom with safe unified style/copy/export.
+
+    Removes Matplotlib's redundant/crash-prone Subplots, Customize, and native Save buttons so
+    every plotting view shares one clean row instead of stacked duplicate button bars.
+    """
+
+    toolitems = tuple(
+        item
+        for item in NavigationToolbar2QT.toolitems
+        if item[0] in ("Home", "Back", "Forward", None, "Pan", "Zoom")
+    )
+
+    def __init__(
+        self,
+        canvas,
+        parent=None,
+        *,
+        on_style: Callable[[], None] | None = None,
+        on_copy: Callable[[], None] | None = None,
+        on_export: Callable[[], None] | None = None,
+        style_getter: Callable[[], FigureStyle] | None = None,
+        style_applier: Callable[[FigureStyle], None] | None = None,
+        extra_actions: list[tuple[str, Callable[[], None], str]] | None = None,
+    ):
+        super().__init__(canvas, parent, coordinates=False)
+        self.setIconSize(QSize(18, 18))
+        self.setMovable(False)
+        self._style_getter = style_getter
+        self._style_applier = style_applier
+        self._on_style = on_style
+        self._on_copy = on_copy
+        self._on_export = on_export
+
+        self.addSeparator()
+        self.style_action = self.addAction("字体/样式…")
+        self.style_action.setToolTip("原地调节字体、字号、线宽、图幅与导出 DPI（不丢失已有修改）")
+        self.style_action.triggered.connect(self._handle_style)
+
+        self.copy_action = self.addAction("复制图")
+        self.copy_action.setToolTip("复制 ≥300 DPI 高清图件到剪贴板（可直接粘贴到 Word / PPT）")
+        self.copy_action.triggered.connect(self._handle_copy)
+
+        self.export_action = self.addAction("导出…")
+        self.export_action.setToolTip("导出 ≥300 DPI 高清 PNG / PDF / SVG 图件")
+        self.export_action.triggered.connect(self._handle_export)
+
+        if extra_actions:
+            self.addSeparator()
+            for label, callback, tip in extra_actions:
+                act = self.addAction(label)
+                if tip:
+                    act.setToolTip(tip)
+                act.triggered.connect(callback)
+
+    def _current_style(self) -> FigureStyle:
+        if callable(self._style_getter):
+            try:
+                st = self._style_getter()
+                if isinstance(st, FigureStyle):
+                    return st
+            except Exception:
+                pass
+        return FigureStyle()
+
+    def _handle_style(self) -> None:
+        if callable(self._on_style):
+            self._on_style()
+            return
+        cur = self._current_style()
+
+        def _apply(new_style: FigureStyle):
+            if callable(self._style_applier):
+                self._style_applier(new_style)
+            else:
+                apply_style_to_canvas(self.canvas, cur, new_style)
+
+        updated = edit_figure_style(self.parentWidget(), cur, on_apply=_apply)
+        if updated is not None:
+            _apply(updated)
+
+    def _handle_copy(self) -> None:
+        if callable(self._on_copy):
+            self._on_copy()
+            return
+        try:
+            copy_figure_to_clipboard(self.canvas, self._current_style())
+        except Exception as exc:
+            QMessageBox.warning(self.parentWidget(), "复制图片失败", str(exc))
+
+    def _handle_export(self) -> None:
+        if callable(self._on_export):
+            self._on_export()
+            return
+        from PySide6.QtWidgets import QFileDialog
+        from .charts import export_figure
+
+        path, _ = QFileDialog.getSaveFileName(
+            self.parentWidget(),
+            "导出高清图件",
+            "figure.png",
+            "PNG (*.png);;PDF (*.pdf);;SVG (*.svg)",
+        )
+        if not path:
+            return
+        try:
+            export_figure(self.canvas.figure, path, self._current_style())
+        except Exception as exc:
+            QMessageBox.warning(self.parentWidget(), "导出失败", str(exc))

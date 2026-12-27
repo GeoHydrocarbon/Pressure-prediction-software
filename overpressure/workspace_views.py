@@ -13,7 +13,7 @@ from matplotlib.figure import Figure
 
 from .charts import FigureStyle, seismic_figure, export_figure
 from .map_view import MapView
-from .ui_style import WindowBoundsGuard
+from .ui_style import WindowBoundsGuard, cleanup_dialog
 from .flow_layout import FlowLayout
 
 
@@ -101,7 +101,11 @@ class SectionPlot(QWidget):
 
     def overlay_dialog(self):
         from .section_overlay_dialog import SectionOverlayDialog
-        SectionOverlayDialog(self).exec()
+        dlg = SectionOverlayDialog(self)
+        try:
+            dlg.exec()
+        finally:
+            cleanup_dialog(dlg)
 
     def set_overlay_settings(self,settings):
         self.overlay_settings=settings;self.redraw();self.overlayChanged.emit(settings)
@@ -195,10 +199,11 @@ class WorkspaceViews:
                 dialog.setModal(False)
                 dialog.setWindowTitle(title)
                 if index == 9:
-                    dialog.resize(1040, 148)
-                    dialog.setMinimumSize(940, 142)
+                    dialog.resize(1040, 144)
+                    dialog.setMinimumSize(940, 140)
+                    dialog.setMaximumHeight(168)
                 else:
-                    dialog.resize(1400 if index == 8 else 850, 850 if index == 8 else 760)
+                    dialog.resize(1400 if index == 8 else 1080 if index == 1 else 850, 850 if index == 8 else 720 if index == 1 else 760)
                 layout = QVBoxLayout(dialog)
                 if index == 9:
                     layout.setContentsMargins(0, 0, 0, 0)
@@ -211,7 +216,19 @@ class WorkspaceViews:
                     widget.show()
                     close = QPushButton('关闭窗口')
                     close.clicked.connect(dialog.hide)
-                    layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+                    if index == 1 and hasattr(self.owner, 'training_button'):
+                        # Pin primary Training actions in a fixed bottom footer so users never scroll to start training.
+                        footer = QHBoxLayout()
+                        footer.setProperty('preserveMargins', True)
+                        for btn in (self.owner.training_data_check, self.owner.training_smoke_button, self.owner.training_button):
+                            if btn.parentWidget() and btn.parentWidget().layout():
+                                btn.parentWidget().layout().removeWidget(btn)
+                            footer.addWidget(btn)
+                        footer.addStretch()
+                        footer.addWidget(close)
+                        layout.addLayout(footer)
+                    else:
+                        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
                 dialog.screen_guard = WindowBoundsGuard(dialog)
                 self.module_dialogs[index] = dialog
             else:
@@ -278,6 +295,8 @@ class WorkspaceViews:
             except Exception as exc:self.owner.log.appendPlainText('平面图窗恢复失败：'+str(exc))
 
     def show_page(self, index):
+        from .modules.catalog import resolve_page
+        index = resolve_page(index)
         if index in self.module_dialogs:
             dialog = self.module_dialogs[index]
             dialog.show()

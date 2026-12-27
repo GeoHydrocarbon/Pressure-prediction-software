@@ -15,7 +15,8 @@ import re
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QElapsedTimer, QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -37,13 +38,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
 
 from .charts import FigureStyle, apply_typography, export_figure
 from .flow_layout import FlowLayout
 from .plot_settings import (
+    UnifiedPlotToolbar,
     apply_style_to_canvas,
     copy_figure_to_clipboard,
     edit_figure_style,
@@ -74,6 +76,28 @@ def _compact_spin(low: float, high: float, value: float, step: float, decimals: 
     return sb
 
 
+class _ComputeSignals(QObject):
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+
+
+class _ComputeJob(QRunnable):
+    def __init__(self, generation: int, fn):
+        super().__init__()
+        self.setAutoDelete(True)
+        self.generation = generation
+        self.fn = fn
+        self.signals = _ComputeSignals()
+
+    def run(self):
+        try:
+            out = self.fn()
+        except Exception as exc:
+            self.signals.failed.emit(self.generation, str(exc))
+            return
+        self.signals.finished.emit(self.generation, out)
+
+
 class ReservoirAvoWorkbench(QWidget):
     """Reusable 4-tab Reservoir & AVO workbench usable both standalone and inside WellRockPhysicsResultView."""
 
@@ -92,6 +116,7 @@ class ReservoirAvoWorkbench(QWidget):
         self._busy = False
         self._last_live_id = None
         self._canvases: list[FigureCanvasQTAgg] = []
+        self._init_compute_pipeline()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -120,54 +145,60 @@ class ReservoirAvoWorkbench(QWidget):
         ctrl_box.setContentsMargins(8, 6, 8, 6)
         ctrl_box.setSpacing(4)
 
+        self.source_banner = QLabel('数据来源：尚未载入单井岩石物理建模结果。')
+        self.source_banner.setWordWrap(True)
+        self.source_banner.setStyleSheet('color: #334155; background: #f1f5f9; border-radius: 4px; padding: 4px 8px; font-size: 11px;')
+        ctrl_box.addWidget(self.source_banner)
+
+        # Hidden fluid-property controls (hosted inside the on-demand Fluid Properties dialog;
+        # inherit from the calibrated modeling scheme unless explicitly overridden by the user).
+        self._fluid_defaults = default_fluid_options(None)
+        self._fluid_host = QWidget(self)
+        self._fluid_host.hide()
+        self.oil_den_spin = _compact_spin(0.55, 1.05, 0.82, 0.02, 2, 92)
+        self.gas_grav_spin = _compact_spin(0.55, 1.50, 0.65, 0.05, 2, 92)
+        self.sal_spin = _compact_spin(0.0, 300000.0, 50000.0, 5000.0, 0, 108)
+        self.gor_spin = _compact_spin(0.0, 500.0, 0.0, 10.0, 1, 92)
+        for sp in (self.oil_den_spin, self.gas_grav_spin, self.sal_spin, self.gor_spin):
+            sp.setParent(self._fluid_host)
+            sp.valueChanged.connect(self._on_fluid_prop_edited)
+
         row1 = FlowLayout()
         row1.addWidget(QLabel('目的层:'))
         self.formation_combo = QComboBox()
-        self.formation_combo.setMinimumWidth(210)
+        self.formation_combo.setMinimumWidth(195)
         self.formation_combo.currentIndexChanged.connect(self._apply_formation_choice)
         row1.addWidget(self.formation_combo)
         row1.addWidget(QLabel('顶深(m):'))
-        self.z_top_spin = _compact_spin(0.0, 20000.0, 1000.0, 10.0, 1, 84)
+        self.z_top_spin = _compact_spin(0.0, 20000.0, 1000.0, 10.0, 1, 82)
+        self.z_top_spin.valueChanged.connect(lambda *_: self.schedule('fluid'))
         row1.addWidget(self.z_top_spin)
         row1.addWidget(QLabel('底深(m):'))
-        self.z_base_spin = _compact_spin(0.0, 20000.0, 1200.0, 10.0, 1, 84)
+        self.z_base_spin = _compact_spin(0.0, 20000.0, 1200.0, 10.0, 1, 82)
+        self.z_base_spin.valueChanged.connect(lambda *_: self.schedule('fluid'))
         row1.addWidget(self.z_base_spin)
         row1.addWidget(QLabel('Sw(油/气):'))
-        self.sw_hc_spin = _compact_spin(0.0, 0.95, 0.20, 0.05, 2, 68)
+        self.sw_hc_spin = _compact_spin(0.0, 0.95, 0.20, 0.05, 2, 66)
         self.sw_hc_spin.setToolTip('油层/气层情景下的束缚水饱和度 Sw（其余 1-Sw 为油或气）')
+        self.sw_hc_spin.valueChanged.connect(lambda *_: self.schedule('fluid'))
         row1.addWidget(self.sw_hc_spin)
-        row1.addWidget(QLabel('油密度:'))
-        self.oil_den_spin = _compact_spin(0.55, 1.05, 0.82, 0.02, 2, 68)
-        row1.addWidget(self.oil_den_spin)
-        row1.addWidget(QLabel('气比重:'))
-        self.gas_grav_spin = _compact_spin(0.55, 1.50, 0.65, 0.05, 2, 68)
-        row1.addWidget(self.gas_grav_spin)
-        row1.addWidget(QLabel('矿化度(ppm):'))
-        self.sal_spin = _compact_spin(0.0, 300000.0, 50000.0, 5000.0, 0, 84)
-        row1.addWidget(self.sal_spin)
-        row1.addWidget(QLabel('GOR:'))
-        self.gor_spin = _compact_spin(0.0, 500.0, 0.0, 10.0, 1, 68)
-        row1.addWidget(self.gor_spin)
-        ctrl_box.addLayout(row1)
-
-        row2 = FlowLayout()
-        self.run_btn = QPushButton('更新全部 4 项储层 / AVO 图件')
+        self.fluid_props_btn = QPushButton('流体物性（继承方案）…')
+        self.fluid_props_btn.setToolTip('默认继承「测井岩石物理建模」方案中的油密度、气比重、矿化度与 GOR；点击可临时覆写')
+        self.fluid_props_btn.clicked.connect(self.open_fluid_props_dialog)
+        row1.addWidget(self.fluid_props_btn)
+        self.run_btn = QPushButton('强制刷新')
         self.run_btn.setProperty('role', 'primary')
+        self.run_btn.setToolTip('所有参数修改后会自动延迟刷新，也可点击此处立即强制重算全部 4 项图件')
         self.run_btn.clicked.connect(self.recompute_all)
-        row2.addWidget(self.run_btn)
-        self.style_btn = QPushButton('字体/样式…')
-        self.style_btn.clicked.connect(self.edit_plot_style)
-        row2.addWidget(self.style_btn)
-        self.copy_btn = QPushButton('复制当前图 (≥300 DPI)')
-        self.copy_btn.clicked.connect(self.copy_current_plot)
-        row2.addWidget(self.copy_btn)
-        self.export_btn = QPushButton('导出当前图件…')
-        self.export_btn.clicked.connect(self.export_current_plot)
-        row2.addWidget(self.export_btn)
+        row1.addWidget(self.run_btn)
+        self.cancel_btn = QPushButton('取消')
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel_computation)
+        row1.addWidget(self.cancel_btn)
         self.info_label = QLabel('请先完成单井岩石物理建模或载入已有建模成果。')
         self.info_label.setStyleSheet('color: #475569; font-size: 11px;')
-        row2.addWidget(self.info_label)
-        ctrl_box.addLayout(row2)
+        row1.addWidget(self.info_label)
+        ctrl_box.addLayout(row1)
         root.addWidget(ctrl_frame)
 
         # 4 Sub-tabs
@@ -211,7 +242,7 @@ class ReservoirAvoWorkbench(QWidget):
         self.res_only_cb = QCheckBox('仅替换目的层')
         self.res_only_cb.setChecked(True)
         self.res_only_cb.setToolTip('勾选时仅在所选目的层 [顶深, 底深] 内做流体替换，围岩保持原位；取消则全井段替换')
-        self.res_only_cb.toggled.connect(self.recompute_all)
+        self.res_only_cb.toggled.connect(lambda *_: self.schedule('fluid'))
         bar.addWidget(self.res_only_cb)
         self.show_fm_cb = QCheckBox('显示地层分层')
         self.show_fm_cb.setChecked(True)
@@ -230,7 +261,7 @@ class ReservoirAvoWorkbench(QWidget):
         pbox = QVBoxLayout(plot_host)
         pbox.setContentsMargins(0, 0, 0, 0)
         self.fluid_canvas = FigureCanvasQTAgg(Figure(figsize=(10.5, 5.6), layout='constrained'))
-        self.fluid_toolbar = NavigationToolbar2QT(self.fluid_canvas, self)
+        self.fluid_toolbar = UnifiedPlotToolbar(self.fluid_canvas, self, on_style=self.edit_plot_style, on_copy=self.copy_current_plot, on_export=self.export_current_plot)
         pbox.addWidget(self.fluid_toolbar)
         pbox.addWidget(self.fluid_canvas, 1)
         install_hover_cursor(self.fluid_canvas)
@@ -310,7 +341,7 @@ class ReservoirAvoWorkbench(QWidget):
         lay.addLayout(bar)
 
         self.rpt_canvas = FigureCanvasQTAgg(Figure(figsize=(10.5, 5.4), layout='constrained'))
-        self.rpt_toolbar = NavigationToolbar2QT(self.rpt_canvas, self)
+        self.rpt_toolbar = UnifiedPlotToolbar(self.rpt_canvas, self, on_style=self.edit_plot_style, on_copy=self.copy_current_plot, on_export=self.export_current_plot)
         lay.addWidget(self.rpt_toolbar)
         lay.addWidget(self.rpt_canvas, 1)
         install_hover_cursor(self.rpt_canvas)
@@ -356,7 +387,7 @@ class ReservoirAvoWorkbench(QWidget):
         pbox = QVBoxLayout(plot_host)
         pbox.setContentsMargins(0, 0, 0, 0)
         self.avo_canvas = FigureCanvasQTAgg(Figure(figsize=(10.5, 5.0), layout='constrained'))
-        self.avo_toolbar = NavigationToolbar2QT(self.avo_canvas, self)
+        self.avo_toolbar = UnifiedPlotToolbar(self.avo_canvas, self, on_style=self.edit_plot_style, on_copy=self.copy_current_plot, on_export=self.export_current_plot)
         pbox.addWidget(self.avo_toolbar)
         pbox.addWidget(self.avo_canvas, 1)
         install_hover_cursor(self.avo_canvas)
@@ -433,7 +464,7 @@ class ReservoirAvoWorkbench(QWidget):
         lay.addLayout(bar)
 
         self.synth_canvas = FigureCanvasQTAgg(Figure(figsize=(11.0, 5.6), layout='constrained'))
-        self.synth_toolbar = NavigationToolbar2QT(self.synth_canvas, self)
+        self.synth_toolbar = UnifiedPlotToolbar(self.synth_canvas, self, on_style=self.edit_plot_style, on_copy=self.copy_current_plot, on_export=self.export_current_plot)
         lay.addWidget(self.synth_toolbar)
         lay.addWidget(self.synth_canvas, 1)
         install_hover_cursor(self.synth_canvas)
@@ -451,6 +482,17 @@ class ReservoirAvoWorkbench(QWidget):
         rec = next((w for w in wells if w.get('name') == well_name), None)
         return list((rec or {}).get('formations') or [])
 
+    def _rock_physics_output_dir(self) -> Path | None:
+        """Same location the rock physics worker saves to: <project output_dir>/rock_physics."""
+        proj = getattr(self.owner, 'project', None)
+        if proj is None or not hasattr(proj, 'resolve'):
+            return None
+        settings = getattr(self.owner, 'settings', None) or getattr(proj, 'settings', None) or {}
+        try:
+            return Path(proj.resolve(settings.get('output_dir', 'outputs'))) / 'rock_physics'
+        except Exception:
+            return None
+
     def refresh_available_sources(self):
         if not hasattr(self, 'source_combo'):
             return
@@ -458,21 +500,18 @@ class ReservoirAvoWorkbench(QWidget):
         self.source_combo.blockSignals(True)
         self.source_combo.clear()
         self.source_combo.addItem('当前实时预览建模结果（自动同步）', ('live', None))
-        # Discover saved well rock physics results in project
-        if self.owner is not None:
-            proj = getattr(self.owner, 'project', None)
-            root_dir = getattr(proj, 'root', None)
-            if root_dir is not None:
-                rp_dir = Path(root_dir) / 'rock_physics'
-                if rp_dir.is_dir():
-                    for rjson in sorted(rp_dir.glob('*/result.json'), key=lambda p: p.stat().st_mtime, reverse=True):
-                        try:
-                            meta = json.loads(rjson.read_text(encoding='utf-8'))
-                            if meta.get('kind') == 'well_rock_physics' or 'table' in meta and 'well' in meta:
-                                title = meta.get('title') or f"{meta.get('well', '')} · {meta.get('scheme_name', rjson.parent.name)}"
-                                self.source_combo.addItem(f'已保存: {title}', ('file', str(rjson.parent)))
-                        except Exception:
-                            continue
+        # Discover saved well rock physics results in the project's output folder
+        rp_dir = self._rock_physics_output_dir()
+        if rp_dir is not None and rp_dir.is_dir():
+            for rjson in sorted(rp_dir.glob('*/result.json'), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    meta = json.loads(rjson.read_text(encoding='utf-8'))
+                except Exception:
+                    continue
+                if meta.get('kind') != 'well_log' or meta.get('preview') is not None or 'table' not in meta:
+                    continue
+                title = meta.get('title') or f"{meta.get('well', '')} · {meta.get('scheme_name', rjson.parent.name)}"
+                self.source_combo.addItem(f'已保存: {title}', ('file', str(rjson.parent)))
         if current is not None:
             idx = self.source_combo.findData(current)
             if idx >= 0:
@@ -502,6 +541,14 @@ class ReservoirAvoWorkbench(QWidget):
                 return
             self._last_live_id = id(res)
             self.load_result(deepcopy(res), None)
+        elif kind == 'file' and payload:
+            p = Path(payload)
+            rjson = p / 'result.json'
+            if not rjson.is_file():
+                QMessageBox.warning(self, '载入失败', f'未找到结果文件：{rjson}')
+                return
+            res = json.loads(rjson.read_text(encoding='utf-8'))
+            self.load_result(res, p)
 
     def sync_if_live_updated(self):
         if not hasattr(self, 'source_combo'):
@@ -513,14 +560,6 @@ class ReservoirAvoWorkbench(QWidget):
         if res is not None and (self.result is None or id(res) != self._last_live_id):
             self._last_live_id = id(res)
             self.load_result(deepcopy(res), None)
-        elif kind == 'file' and payload:
-            p = Path(payload)
-            rjson = p / 'result.json'
-            if not rjson.is_file():
-                QMessageBox.warning(self, '载入失败', f'未找到结果文件：{rjson}')
-                return
-            res = json.loads(rjson.read_text(encoding='utf-8'))
-            self.load_result(res, p)
 
     def load_result(self, result: dict[str, Any], result_path: Path | None = None):
         self.result = result
@@ -528,13 +567,15 @@ class ReservoirAvoWorkbench(QWidget):
         scheme = (result.get('parameters') or {}).get('adopted_scheme') or result.get('scheme') or {}
         opts = default_fluid_options(scheme)
 
-        # Populate fluid spinboxes from calibrated scheme
+        # Populate fluid spinboxes from calibrated scheme (inherited baseline)
+        self._fluid_defaults = dict(opts)
         self._busy = True
         try:
             self.oil_den_spin.setValue(float(opts['oil_density']))
             self.gas_grav_spin.setValue(float(opts['gas_gravity']))
             self.sal_spin.setValue(float(opts['salinity_ppm']))
             self.gor_spin.setValue(float(opts['gor']))
+            self._update_fluid_override_badge()
 
             # Extract depth bounds and formations
             tbl = result.get('table') or {}
@@ -573,7 +614,52 @@ class ReservoirAvoWorkbench(QWidget):
         finally:
             self._busy = False
 
-        self.recompute_all()
+        self._update_source_banner()
+        row_count = len((result.get('table') or {}).get('rows') or [])
+        if row_count <= 2000:
+            self._recompute_sync()
+        else:
+            self.schedule(*self.ALL_STAGES, immediate=True)
+
+    def _update_source_banner(self):
+        if not self.result:
+            self.source_banner.setText('数据来源：尚未载入单井岩石物理建模结果。')
+            self.source_banner.setStyleSheet('color: #334155; background: #f1f5f9; border-radius: 4px; padding: 4px 8px; font-size: 11px;')
+            return
+        well = self.result.get('well', '未知井')
+        scheme_name = self.result.get('scheme_name') or self._active_scheme().get('name', '未命名方案')
+        is_preview = self.result.get('preview') is not None or self.result_path is None
+        src_tag = '实时预览（未保存）' if is_preview else '已保存成果'
+        m_all = (self.result.get('metrics') or {}).get('all') or {}
+        metric_parts = []
+        poor_fit = False
+        if 'vp' in m_all:
+            rmse = float(m_all['vp'].get('rmse', 0.0))
+            metric_parts.append(f'Vp RMSE={rmse:.0f} m/s')
+            if rmse > 250.0:
+                poor_fit = True
+        if 'vs' in m_all:
+            rmse = float(m_all['vs'].get('rmse', 0.0))
+            metric_parts.append(f'Vs RMSE={rmse:.0f} m/s')
+            if rmse > 200.0:
+                poor_fit = True
+        if 'rho' in m_all:
+            rmse = float(m_all['rho'].get('rmse', 0.0))
+            metric_parts.append(f'ρ RMSE={rmse:.3f} g/cm³')
+            if rmse > 0.12:
+                poor_fit = True
+        unit_warnings = [str(w) for w in (self.result.get('warnings') or []) if str(w).startswith('单位检查：')]
+        fit_txt = ' · '.join(metric_parts) if metric_parts else '无实测曲线对比'
+        text = f'数据源：井「{well}」 · 方案「{scheme_name}」 · {src_tag} ｜ 拟合质量：{fit_txt}'
+        if unit_warnings:
+            text += f' ｜ ⚠ {unit_warnings[0]}'
+            self.source_banner.setStyleSheet('color: #92400e; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: 600;')
+        elif poor_fit:
+            text += ' ｜ ⚠ 模型拟合误差偏大，建议先回到「测井岩石物理建模」完成标定后再解读流体与 AVO 结果'
+            self.source_banner.setStyleSheet('color: #92400e; background: #fffbeb; border: 1px solid #fbbf24; border-radius: 4px; padding: 4px 8px; font-size: 11px;')
+        else:
+            self.source_banner.setStyleSheet('color: #1e3a5f; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 4px 8px; font-size: 11px;')
+        self.source_banner.setText(text)
 
     def _apply_formation_choice(self, *_):
         if self._busy:
@@ -587,7 +673,85 @@ class ReservoirAvoWorkbench(QWidget):
             self.z_base_spin.setValue(float(bounds[1]))
         finally:
             self._busy = False
-        self.recompute_all()
+        self.schedule('fluid')
+
+    def fluid_props_overridden(self) -> bool:
+        d = self._fluid_defaults
+        return any(
+            abs(val - float(d[key])) > tol
+            for key, val, tol in (
+                ('oil_density', float(self.oil_den_spin.value()), 1e-4),
+                ('gas_gravity', float(self.gas_grav_spin.value()), 1e-4),
+                ('salinity_ppm', float(self.sal_spin.value()), 1.0),
+                ('gor', float(self.gor_spin.value()), 1e-3),
+            )
+        )
+
+    def _update_fluid_override_badge(self):
+        if not hasattr(self, 'fluid_props_btn'):
+            return
+        if self.fluid_props_overridden():
+            self.fluid_props_btn.setText('流体物性（已覆盖）…')
+            self.fluid_props_btn.setStyleSheet('color: #92400e; background: #fffbeb; border: 1px solid #f59e0b;')
+        else:
+            self.fluid_props_btn.setText('流体物性（继承方案）…')
+            self.fluid_props_btn.setStyleSheet('')
+
+    def _on_fluid_prop_edited(self, *_):
+        self._update_fluid_override_badge()
+        self.schedule('fluid')
+
+    def reset_fluid_props_to_scheme(self):
+        d = self._fluid_defaults
+        self._busy = True
+        try:
+            self.oil_den_spin.setValue(float(d['oil_density']))
+            self.gas_grav_spin.setValue(float(d['gas_gravity']))
+            self.sal_spin.setValue(float(d['salinity_ppm']))
+            self.gor_spin.setValue(float(d['gor']))
+        finally:
+            self._busy = False
+        self._update_fluid_override_badge()
+        self.schedule('fluid')
+
+    def open_fluid_props_dialog(self):
+        from PySide6.QtWidgets import QFormLayout
+        dlg = QDialog(self)
+        dlg.setWindowTitle('流体物性参数（默认继承岩石物理建模方案）')
+        dlg.resize(400, 250)
+        lay = QVBoxLayout(dlg)
+        note = QLabel('以下参数默认继承当前建模方案；在此修改仅作用于本次储层与 AVO 分析，不改动原建模方案。')
+        note.setWordWrap(True)
+        note.setStyleSheet('color: #475569; font-size: 11px;')
+        lay.addWidget(note)
+        form = QFormLayout()
+        fields = [
+            ('原油参考密度 (g/cm³)', self.oil_den_spin),
+            ('天然气相对比重', self.gas_grav_spin),
+            ('地层水矿化度 (ppm)', self.sal_spin),
+            ('气油比 GOR (L/L)', self.gor_spin),
+        ]
+        for label, widget in fields:
+            widget.setParent(dlg)
+            widget.show()
+            form.addRow(label, widget)
+        lay.addLayout(form)
+        row = QHBoxLayout()
+        reset_btn = QPushButton('恢复继承建模方案')
+        reset_btn.clicked.connect(self.reset_fluid_props_to_scheme)
+        row.addWidget(reset_btn)
+        row.addStretch()
+        close_btn = QPushButton('完成')
+        close_btn.clicked.connect(dlg.accept)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+        try:
+            dlg.exec()
+        finally:
+            for _, widget in fields:
+                widget.setParent(self._fluid_host)
+                widget.hide()
+            dlg.deleteLater()
 
     def _current_fluid_opts(self) -> dict[str, float]:
         sw_hc = float(self.sw_hc_spin.value())
@@ -606,85 +770,216 @@ class ReservoirAvoWorkbench(QWidget):
         return (self.result.get('parameters') or {}).get('adopted_scheme') or self.result.get('scheme') or {}
 
     # ------------------------------------------------------------------
-    # Computation dispatch
+    # Computation dispatch: debounced & run on a background thread pool.
+    # Every control change schedules only the stages it affects; stale jobs
+    # are discarded automatically and users can cancel at any time.
     # ------------------------------------------------------------------
-    def recompute_all(self, *_):
+    ALL_STAGES = frozenset({'fluid', 'rpt', 'avo', 'synth'})
+
+    def _init_compute_pipeline(self):
+        self._pending_stages: set[str] = set()
+        self._generation = 0
+        self._job_running = False
+        self._jobs: set = set()
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(350)
+        self._debounce.timeout.connect(self._launch_job)
+
+    def closeEvent(self, event):
+        self.cancel_computation(quiet=True)
+        super().closeEvent(event)
+
+    def schedule(self, *stages: str, immediate: bool = False):
         if self._busy or self.result is None:
             return
+        self._pending_stages |= set(stages) or set(self.ALL_STAGES)
+        if immediate:
+            self._debounce.stop()
+            self._launch_job()
+        else:
+            self._debounce.start()
+
+    def cancel_computation(self, *, quiet: bool = False):
+        self._debounce.stop()
+        self._pending_stages.clear()
+        self._generation += 1
+        self._job_running = False
+        if hasattr(self, 'cancel_btn'):
+            self.cancel_btn.setEnabled(False)
+        if not quiet and hasattr(self, 'info_label'):
+            self.info_label.setText('已取消本次储层 / AVO 后台计算。')
+
+    def recompute_all(self, *_):
+        """Force immediate recomputation of all 4 stages."""
+        self.schedule(*self.ALL_STAGES, immediate=True)
+
+    def _recompute_sync(self):
+        """Fast synchronous path used on initial load of small well tables."""
+        if self.result is None:
+            return
+        self._debounce.stop()
+        self._pending_stages.clear()
+        self._generation += 1
         try:
-            z_top = float(self.z_top_spin.value())
-            z_base = float(self.z_base_spin.value())
-            opts = self._current_fluid_opts()
-            self.fluid_result = compute_fluid_scenarios(
-                self.result,
-                self._active_scheme(),
-                fluid_opts=opts,
-                z_top=z_top,
-                z_base=z_base,
-                reservoir_only=self.res_only_cb.isChecked(),
-            )
-            self._recompute_rpt_only(draw=False)
-            self._recompute_avo_only(draw=False)
-            self._recompute_synth_only(draw=False)
-            self.draw_fluid_logs()
-            self.draw_rpt()
-            self.draw_avo()
-            self.draw_synth()
-            well = self.result.get('well', '当前井')
-            n_zone = int(self.fluid_result['in_zone'].sum())
-            self.info_label.setText(
-                f'已更新 [{well}] 目的层 {self.fluid_result["z_top"]:.1f} ~ {self.fluid_result["z_base"]:.1f} m（{n_zone} 采样点）的 4 项储层与 AVO 图件。'
-            )
+            out = self._run_stages(self.result, None, set(self.ALL_STAGES), self._snapshot_params())
+            self._apply_stage_output(out)
         except Exception as exc:
             self.info_label.setText(f'储层/AVO 计算提示：{exc}')
 
     def _recompute_rpt_only(self, *_, draw: bool = True):
-        if self._busy or self.fluid_result is None:
-            return
-        mask = self.fluid_result['in_zone']
-        t_arr = self.fluid_result['temperature']
-        p_arr = self.fluid_result['pressure']
-        t_med = float(np.nanmedian(t_arr[mask])) if mask.any() and np.isfinite(t_arr[mask]).any() else 80.0
-        p_med = float(np.nanmedian(p_arr[mask])) if mask.any() and np.isfinite(p_arr[mask]).any() else 30.0
-        self.rpt_result = build_rpt_grid(
-            self._active_scheme(),
-            temperature=t_med,
-            pressure=p_med,
-            fluid_opts=self._current_fluid_opts(),
-            hc_fluid=self.rpt_hc.currentData() or 'gas',
-        )
-        if draw:
-            self.draw_rpt()
+        self.schedule('rpt')
 
     def _recompute_avo_only(self, *_, draw: bool = True):
-        if self._busy or self.fluid_result is None:
-            return
-        self.avo_result = compute_avo_analysis(
-            self.fluid_result,
+        self.schedule('avo')
+
+    def _recompute_synth_only(self, *_, draw: bool = True):
+        self.schedule('synth')
+
+    def is_computing(self) -> bool:
+        return self._job_running or self._debounce.isActive() or bool(self._pending_stages)
+
+    def wait_until_idle(self, timeout_ms: int = 60000) -> bool:
+        """Process events until all scheduled background computations finish."""
+        timer = QElapsedTimer()
+        timer.start()
+        while self.is_computing() and timer.elapsed() < timeout_ms:
+            if self._debounce.isActive() and not self._job_running:
+                self._debounce.stop()
+                self._launch_job()
+            QCoreApplication.processEvents()
+            QThread.msleep(5)
+        QCoreApplication.processEvents()
+        return not self.is_computing()
+
+    def _snapshot_params(self) -> dict[str, Any]:
+        return dict(
+            scheme=deepcopy(self._active_scheme()),
+            fluid_opts=self._current_fluid_opts(),
+            z_top=float(self.z_top_spin.value()),
+            z_base=float(self.z_base_spin.value()),
+            reservoir_only=self.res_only_cb.isChecked(),
+            hc_fluid=self.rpt_hc.currentData() or 'gas',
             interface=self.avo_interface.currentData() or 'top',
             cap_thickness_m=float(self.cap_thick_spin.value()),
             max_angle=float(self.avo_angle_spin.value()),
+            f0_hz=float(self.f0_spin.value()),
+            phase_deg=float(self.phase_spin.value()),
+            backus_window_m=float(self.backus_spin.value()),
+            synth_max_angle=float(self.synth_angle_spin.value()),
+            align_time=self.align_time_cb.isChecked(),
         )
-        if draw:
-            self.draw_avo()
 
-    def _recompute_synth_only(self, *_, draw: bool = True):
-        if self._busy or self.fluid_result is None:
-            return
-        try:
-            self.synth_result = compute_synthetic_gather(
-                self.fluid_result,
-                f0_hz=float(self.f0_spin.value()),
-                phase_deg=float(self.phase_spin.value()),
-                backus_window_m=float(self.backus_spin.value()),
-                max_angle=float(self.synth_angle_spin.value()),
-                align_time=self.align_time_cb.isChecked(),
+    @staticmethod
+    def _run_stages(result, cached_fluid, stages: set[str], p: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        fluid = cached_fluid
+        if 'fluid' in stages or fluid is None:
+            fluid = compute_fluid_scenarios(
+                result, p['scheme'], fluid_opts=p['fluid_opts'],
+                z_top=p['z_top'], z_base=p['z_base'], reservoir_only=p['reservoir_only'],
             )
-        except Exception as exc:
-            self.synth_result = None
-            self.info_label.setText(f'合成角道集提示：{exc}')
-        if draw:
+            stages = set(stages) | {'fluid', 'rpt', 'avo', 'synth'}
+        out['fluid'] = fluid
+        if 'rpt' in stages:
+            mask = fluid['in_zone']
+            t_arr, p_arr = fluid['temperature'], fluid['pressure']
+            t_med = float(np.nanmedian(t_arr[mask])) if mask.any() and np.isfinite(t_arr[mask]).any() else 80.0
+            p_med = float(np.nanmedian(p_arr[mask])) if mask.any() and np.isfinite(p_arr[mask]).any() else 30.0
+            out['rpt'] = build_rpt_grid(
+                p['scheme'], temperature=t_med, pressure=p_med,
+                fluid_opts=p['fluid_opts'], hc_fluid=p['hc_fluid'],
+            )
+        if 'avo' in stages:
+            out['avo'] = compute_avo_analysis(
+                fluid, interface=p['interface'],
+                cap_thickness_m=p['cap_thickness_m'], max_angle=p['max_angle'],
+            )
+        if 'synth' in stages:
+            try:
+                out['synth'] = compute_synthetic_gather(
+                    fluid, f0_hz=p['f0_hz'], phase_deg=p['phase_deg'],
+                    backus_window_m=p['backus_window_m'],
+                    max_angle=p['synth_max_angle'], align_time=p['align_time'],
+                )
+            except Exception as exc:
+                out['synth'] = None
+                out['synth_error'] = str(exc)
+        out['stages'] = stages
+        return out
+
+    def _launch_job(self):
+        if self.result is None or not self._pending_stages:
+            return
+        if self._job_running:
+            return
+        stages = set(self._pending_stages)
+        self._pending_stages.clear()
+        self._generation += 1
+        generation = self._generation
+        params = self._snapshot_params()
+        result = self.result
+        cached = None if 'fluid' in stages else self.fluid_result
+        self._job_running = True
+        if hasattr(self, 'cancel_btn'):
+            self.cancel_btn.setEnabled(True)
+        self.info_label.setText('后台计算储层 / AVO 图件中…')
+        job = _ComputeJob(generation, lambda: self._run_stages(result, cached, stages, params))
+        job.signals.finished.connect(self._on_job_finished)
+        job.signals.failed.connect(self._on_job_failed)
+        self._jobs.add(job.signals)
+        QThreadPool.globalInstance().start(job)
+
+    def _job_done(self, signals_obj):
+        self._jobs.discard(signals_obj)
+        if not isValid(self):
+            return
+        self._job_running = False
+        if hasattr(self, 'cancel_btn'):
+            self.cancel_btn.setEnabled(False)
+        if self._pending_stages:
+            self._launch_job()
+
+    def _on_job_failed(self, generation: int, message: str):
+        sender = self.sender()
+        if isValid(self) and generation == self._generation:
+            self.info_label.setText(f'储层/AVO 计算提示：{message}')
+        self._job_done(sender)
+
+    def _on_job_finished(self, generation: int, out: dict[str, Any]):
+        sender = self.sender()
+        if not isValid(self):
+            self._jobs.discard(sender)
+            return
+        if generation != self._generation or self._pending_stages:
+            self._job_done(sender)
+            return
+        self._apply_stage_output(out)
+        self._job_done(sender)
+
+    def _apply_stage_output(self, out: dict[str, Any]):
+        stages = out['stages']
+        self.fluid_result = out['fluid']
+        if 'rpt' in out:
+            self.rpt_result = out['rpt']
+        if 'avo' in out:
+            self.avo_result = out['avo']
+        if 'synth' in out:
+            self.synth_result = out['synth']
+        if 'fluid' in stages:
+            self.draw_fluid_logs()
+        if 'rpt' in stages:
+            self.draw_rpt()
+        if 'avo' in stages:
+            self.draw_avo()
+        if 'synth' in stages:
             self.draw_synth()
+        well = (self.result or {}).get('well', '当前井')
+        fr = self.fluid_result
+        text = f'已更新 [{well}] 目的层 {fr["z_top"]:.1f} ~ {fr["z_base"]:.1f} m（{int(fr["in_zone"].sum())} 采样点）。'
+        if out.get('synth_error'):
+            text += f' 合成角道集提示：{out["synth_error"]}'
+        self.info_label.setText(text)
 
     # ------------------------------------------------------------------
     # Drawing routines (all unified with apply_typography + reset_toolbar_dialogs)
@@ -1188,37 +1483,67 @@ class ReservoirAvoWorkbench(QWidget):
                 name = tbl.item(r, 1).text().strip()
                 if not name:
                     continue
-                if name in existing:
-                    QMessageBox.warning(self, '名称冲突', f'井中已存在曲线「{name}」，请更换名称。')
+                if name in existing or name in {s[1] for s in selected}:
+                    QMessageBox.warning(self, '名称冲突', f'曲线名称「{name}」已存在或重复，请更换名称。')
                     return
                 selected.append((col, name, unit))
         if not selected:
             return
-
-        # Save CSV inside project directory so references remain portable
-        proj = getattr(self.owner, 'project', None)
-        out_dir = self.result_path or (Path(proj.root) / 'rock_physics' / 'fluid_substitution' if proj else Path.cwd())
-        out_dir.mkdir(parents=True, exist_ok=True)
-        safe_well = re.sub(r'[^\w\u4e00-\u9fff-]+', '_', well_name)
-        csv_path = out_dir / f'{safe_well}_fluid_substitution.csv'
-        export_fluid_scenarios_csv(self.fluid_result, csv_path)
-        stored_path = proj.store(csv_path) if proj and hasattr(proj, 'store') else str(csv_path)
-
-        before = deepcopy(self.owner.library.wells)
         try:
+            self.save_fluid_curves(selected)
+        except Exception as exc:
+            QMessageBox.warning(self, '保存失败', str(exc))
+
+    def save_fluid_curves(self, selected: list[tuple[str, str, str]]) -> Path:
+        """Write a new CSV (never overwriting earlier ones) and register curves on the well.
+
+        Raises on failure and leaves the well library unchanged.
+        """
+        if self.fluid_result is None or self.owner is None or not self.result:
+            raise ValueError('请先加载单井建模成果。')
+        well_name = str(self.result.get('well', ''))
+        library = self.owner.library
+        before = deepcopy(library.wells)
+        target_well = next((w for w in library.wells if w.get('name') == well_name), None)
+        if target_well is None:
+            raise ValueError(f'项目井库中未找到井「{well_name}」。')
+        existing = {c['name'] for c in target_well.get('curves', [])}
+        names = [name for _, name, _ in selected]
+        if len(set(names)) != len(names) or existing & set(names):
+            raise ValueError('曲线名称已存在或重复，请更换名称。')
+        base_dir = self._rock_physics_output_dir() or (self.result_path.parent if self.result_path else None)
+        if base_dir is None:
+            raise ValueError('无法确定项目成果目录，请先保存项目。')
+        from datetime import datetime
+        safe_well = re.sub(r'[^\w\u4e00-\u9fff-]+', '_', well_name)
+        out_dir = base_dir / 'fluid_substitution'
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            csv_path = out_dir / f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_{safe_well}.csv"
+            export_fluid_scenarios_csv(self.fluid_result, csv_path)
+            depth = self.fluid_result['depth']
             for col, name, unit in selected:
                 target_well['curves'].append({
                     'name': name,
                     'column': col,
                     'unit': unit,
-                    'path': stored_path,
+                    'path': str(csv_path.resolve()),
+                    'well_column': '',
+                    'well_value': well_name,
                     'depth_column': 'Depth',
                     'depth_unit': 'm',
+                    'depth_min': float(np.nanmin(depth)),
+                    'depth_max': float(np.nanmax(depth)),
+                    'rows': int(len(depth)),
+                    'role': 'derived',
+                    'method': 'fluid_substitution',
                 })
-            if hasattr(self.owner, 'shell') and hasattr(self.owner.shell, 'persist_workspace'):
-                self.owner.shell.persist_workspace()
-            self.owner.library.refresh()
-            self.info_label.setText(f'已保存 {len(selected)} 条流体替换曲线到井「{well_name}」。')
-        except Exception as exc:
-            self.owner.library.wells = before
-            QMessageBox.warning(self, '保存失败', str(exc))
+            shell = getattr(self.owner, 'shell', None)
+            if shell is not None and hasattr(shell, 'persist_workspace'):
+                shell.persist_workspace()
+            library.refresh()
+        except Exception:
+            library.wells = before
+            raise
+        self.info_label.setText(f'已保存 {len(selected)} 条流体替换曲线到井「{well_name}」。')
+        return csv_path

@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
                               QPushButton, QDoubleSpinBox, QCheckBox, QSizePolicy)
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 from .runtime import worker_command, user_data_root
@@ -16,6 +16,7 @@ from .seismic_view import Slice
 from .flow_layout import FlowLayout
 from .charts import FigureStyle, apply_typography
 from .plane_layers import PlaneLayers
+from .plot_settings import UnifiedPlotToolbar
 
 
 class MapView(PlaneLayers,QWidget):
@@ -78,8 +79,6 @@ class MapView(PlaneLayers,QWidget):
         remove = QPushButton('移除选中剖面线')
         remove.clicked.connect(self.remove_line)
         row.addWidget(remove)
-        layout.addLayout(row)
-        row = FlowLayout()
         self.attribute = QCheckBox('显示时间切片')
         row.addWidget(self.attribute)
         self.time = QDoubleSpinBox()
@@ -87,7 +86,7 @@ class MapView(PlaneLayers,QWidget):
         self.time.setDecimals(3)
         self.time.setSuffix(' ms')
         self.time.setKeyboardTracking(False)
-        self.time.setMaximumWidth(140)
+        self.time.setFixedWidth(120)
         row.addWidget(self.time)
         self.equal_scale=QCheckBox('等比例坐标')
         self.equal_scale.setToolTip('勾选后保持横纵坐标尺度一致；取消勾选时适应窗口。剖面取道始终使用原始坐标。')
@@ -101,7 +100,7 @@ class MapView(PlaneLayers,QWidget):
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumSize(0,0)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self.toolbar = UnifiedPlotToolbar(self.canvas, self)
         self.toolbar.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
         layout.addWidget(self.toolbar)
         layout.addWidget(self.canvas, 1)

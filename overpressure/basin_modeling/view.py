@@ -221,8 +221,21 @@ class BasinModelingResultView(QWidget):
         self.ro_table.setAlternatingRowColors(True)
         self.tabs.addTab(self.ro_table, "实测 Ro 标定明细")
 
+        # Tab 4: Paleo-pressure & Tectonic Expulsion Diagnostics
+        self.paleo_table = QTableWidget(0, 9)
+        self.paleo_table.setHorizontalHeaderLabels([
+            "目标层位", "年龄 (Ma)", "用途", "目标压力(MPa)", "排烃前(MPa)",
+            "排烃后(MPa)", "排油(mg/g)", "排气(mg/g)", "诊断说明",
+        ])
+        self.paleo_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.paleo_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.paleo_table.horizontalHeader().setStretchLastSection(True)
+        self.paleo_table.verticalHeader().setDefaultSectionSize(25)
+        self.paleo_table.setAlternatingRowColors(True)
+        self.tabs.addTab(self.paleo_table, "古压力与构造排烃诊断")
+
         from .widgets import install_table_copy_shortcut
-        for tbl in (self.thickness_table, self.op_table, self.ro_table):
+        for tbl in (self.thickness_table, self.op_table, self.ro_table, self.paleo_table):
             install_table_copy_shortcut(tbl)
 
         self.status_label = QLabel("尚未载入 1D 盆地模拟成果。请运行模拟或从项目对象树打开已有成果。")
@@ -471,6 +484,32 @@ class BasinModelingResultView(QWidget):
                 item = QTableWidgetItem(txt)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.ro_table.setItem(r, c, item)
+
+        paleo_rows = s.get("paleo_pressure_diagnostics", [])
+        self.paleo_table.setRowCount(len(paleo_rows))
+        for r, rec in enumerate(paleo_rows):
+            age_txt = f"{rec.get('age_ma', '')}" if rec.get("end_age_ma") is None else f"{rec.get('age_ma', '')}~{rec.get('end_age_ma', '')}"
+            role_txt = "构造泄压" if rec.get("role") == "tectonic_expulsion" else "标定对比"
+            fmt_num = lambda v: "—" if v is None else f"{float(v):.2f}"
+            fm_txt = str(rec.get("formation", ""))
+            if rec.get("depth_m") is not None:
+                fm_txt = f"{fm_txt} ({float(rec['depth_m']):g} m)"
+            vals = (
+                fm_txt,
+                age_txt,
+                role_txt,
+                fmt_num(rec.get("target_pp_mpa")),
+                fmt_num(rec.get("pre_pp_mpa")),
+                fmt_num(rec.get("post_pp_mpa")),
+                f"{float(rec.get('expelled_oil_mg_g_toc', 0.0)):.2f}",
+                f"{float(rec.get('expelled_gas_mg_g_toc', 0.0)):.2f}",
+                str(rec.get("message", "")),
+            )
+            for c, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if c in (3, 4, 5, 6, 7):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.paleo_table.setItem(r, c, item)
 
     def _selected_targets(self) -> list[str]:
         raw = [v.strip() for v in self.target_edit.text().replace("，", ",").split(",") if v.strip()]

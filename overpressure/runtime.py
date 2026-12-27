@@ -41,6 +41,10 @@ def worker_python() -> str:
     candidates = [Path(override)] if override else []
     candidates.extend((Path.home() / ".conda" / "envs" / "pytorch_env" / "python.exe", Path(sys.executable)))
     for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            # An inaccessible candidate (e.g. permission denied) is skipped, not fatal.
+            continue
     raise RuntimeError("未找到计算环境的 Python")

@@ -396,6 +396,68 @@ def plot_source_rock_kinetics(
     _save_figure(fig, out_path, dpi=dpi)
 
 
+def _overlay_paleo_pressure_points(
+    ax,
+    result: BasinSimulationResult,
+    formations: Sequence[str] | set[str],
+    y_mode: str = "dp",
+) -> list[Any]:
+    """Overlay fluid-inclusion / tectonic expulsion diagnostic markers on a time-series pressure axis.
+
+    y_mode: 'dp' (excess overpressure MPa), 'pp' (total pore pressure MPa), or 'pc' (pressure coeff).
+    """
+    diags = getattr(result, "paleo_pressure_diagnostics", None) or []
+    if not diags:
+        return []
+    fm_set = set(formations)
+    buckets: dict[str, tuple[list[float], list[float]]] = {
+        "triggered": ([], []),
+        "not_reached": ([], []),
+        "calibration": ([], []),
+    }
+    windows: list[tuple[float, float, float, str]] = []
+    for rec in diags:
+        if rec.get("formation") not in fm_set:
+            continue
+        status = str(rec.get("status") or "")
+        if status not in buckets:
+            continue
+        age = rec.get("age_ma")
+        t_dp = rec.get("target_dp_mpa")
+        t_pp = rec.get("target_pp_mpa")
+        ph = rec.get("hydrostatic_mpa")
+        if age is None or t_dp is None or t_pp is None:
+            continue
+        if y_mode == "pp":
+            y_val = float(t_pp)
+        elif y_mode == "pc":
+            if ph is None or float(ph) <= 0.01:
+                continue
+            y_val = float(t_pp) / float(ph)
+        else:
+            y_val = float(t_dp)
+        buckets[status][0].append(float(age))
+        buckets[status][1].append(y_val)
+        if rec.get("end_age_ma") is not None:
+            windows.append((float(age), float(rec["end_age_ma"]), y_val, status))
+
+    handles: list[Any] = []
+    styles = (
+        ("triggered", "v", "#BE123C", "#0F172A", 68, "已触发构造泄压点"),
+        ("not_reached", "X", "#D97706", "#0F172A", 72, "未达标告警点（计算偏低）"),
+        ("calibration", "D", "#1D4ED8", "#FFFFFF", 56, "古压力标定参考点"),
+    )
+    for key, marker, fc, ec, sz, lbl in styles:
+        xs, ys = buckets[key]
+        if xs:
+            sc = ax.scatter(xs, ys, marker=marker, s=sz, color=fc, edgecolor=ec, linewidth=0.9, zorder=7, label=lbl)
+            handles.append(sc)
+    for a0, a1, yv, status in windows:
+        col = "#BE123C" if status == "triggered" else "#D97706"
+        ax.plot([a0, a1], [yv, yv], color=col, lw=2.4, ls="-", alpha=0.85, zorder=6)
+    return handles
+
+
 def build_overpressure_history_figure(
     result: BasinSimulationResult,
     target_fms: Sequence[str],
@@ -452,7 +514,24 @@ def build_overpressure_history_figure(
         c = colors[i % len(colors)]
         ax.plot(trc.ages_ma[valid], trc.overpressure_total_mpa[valid], color=c, lw=2.1, label=f"{fm} 总超压")
         ax.plot(trc.ages_ma[valid], trc.overpressure_comp_mpa[valid], color=c, lw=1.4, ls="--", label=f"{fm} 纯欠压实")
+        if len(trc.overpressure_guo_mpa) == len(trc.ages_ma) and np.nanmax(np.where(valid, trc.overpressure_guo_mpa, 0.0)) > 0.05:
+            ax.plot(trc.ages_ma[valid], trc.overpressure_guo_mpa[valid], color=c, lw=1.8, ls="-.", label=f"{fm} 郭小文生烃增压")
+            if (
+                len(trc.overpressure_guo_unconstrained_mpa) == len(trc.ages_ma)
+                and np.nanmax(np.abs(np.where(valid, trc.overpressure_guo_unconstrained_mpa - trc.overpressure_guo_mpa, 0.0))) > 0.05
+            ):
+                ax.plot(
+                    trc.ages_ma[valid],
+                    trc.overpressure_guo_unconstrained_mpa[valid],
+                    color=c,
+                    lw=1.2,
+                    ls=":",
+                    alpha=0.85,
+                    label=f"{fm} 郭模型(无构造对照)",
+                )
         plotted += 1
+
+    _overlay_paleo_pressure_points(ax, result, target_fms, y_mode="dp")
 
     ax.invert_xaxis()
     ax.set_xlabel("地质年代 Age (Ma)", fontsize=10)
@@ -548,7 +627,15 @@ def build_dashboard_2x2_figure(
         c = colors[i % len(colors)]
         ax.plot(t_fm.ages_ma[v], t_fm.overpressure_total_mpa[v], color=c, lw=1.9, label=f"{fm} 总超压")
         ax.plot(t_fm.ages_ma[v], t_fm.overpressure_comp_mpa[v], color=c, lw=1.2, ls="--", label=f"{fm} 欠压实")
+        if len(t_fm.overpressure_guo_mpa) == len(t_fm.ages_ma) and np.nanmax(np.where(v, t_fm.overpressure_guo_mpa, 0.0)) > 0.05:
+            ax.plot(t_fm.ages_ma[v], t_fm.overpressure_guo_mpa[v], color=c, lw=1.5, ls="-.", label=f"{fm} 郭小文生烃")
+            if (
+                len(t_fm.overpressure_guo_unconstrained_mpa) == len(t_fm.ages_ma)
+                and np.nanmax(np.abs(np.where(v, t_fm.overpressure_guo_unconstrained_mpa - t_fm.overpressure_guo_mpa, 0.0))) > 0.05
+            ):
+                ax.plot(t_fm.ages_ma[v], t_fm.overpressure_guo_unconstrained_mpa[v], color=c, lw=1.0, ls=":", alpha=0.8, label=f"{fm} 郭(无构造)")
         plotted += 1
+    _overlay_paleo_pressure_points(ax, result, target_fms, y_mode="dp")
     ax.invert_xaxis()
     ax.set_xlabel("地质年代 Age (Ma)", fontsize=9)
     ax.set_ylabel("古超压 (MPa)", fontsize=9)
@@ -775,7 +862,9 @@ BURIAL_CONTOUR_FIELDS: tuple[tuple[str, str], ...] = (
     ("temp", "地层温度 (°C)"),
     ("op_total", "总古超压 (MPa)"),
     ("op_comp", "纯欠压实超压 (MPa)"),
+    ("op_guo", "生烃超压 · 郭小文模型 (MPa)"),
     ("pc", "压力系数"),
+    ("pc_guo", "生烃压力系数 · 郭小文模型"),
     ("phi", "孔隙度 (%)"),
 )
 
@@ -795,10 +884,16 @@ X_VS_TIME_VARS: tuple[tuple[str, str, str], ...] = (
     ("op_total", "总古超压 Overpressure Total", "MPa"),
     ("op_comp", "纯欠压实超压 Overpressure Comp", "MPa"),
     ("op_hc", "生烃增压增量 HC Increment", "MPa"),
+    ("op_guo", "生烃超压 (郭小文模型) Guo HC Overpressure", "MPa"),
+    ("op_guo_unc", "生烃超压 (郭模型无构造对照) Guo Unconstrained", "MPa"),
     ("pp", "孔隙压力 Pore Pressure", "MPa"),
+    ("pp_guo", "生烃孔隙压力 (郭小文模型) Guo Pore Pressure", "MPa"),
+    ("pp_guo_unc", "生烃孔隙压力 (郭模型无构造对照) Guo Pp Unconstrained", "MPa"),
     ("hydro", "静水压力 Hydrostatic", "MPa"),
     ("litho", "上覆岩层压力 Lithostatic", "MPa"),
     ("pc", "压力系数 Pressure Coeff", "无量纲"),
+    ("pc_guo", "生烃压力系数 (郭小文模型) Guo Pressure Coeff", "无量纲"),
+    ("pc_guo_unc", "生烃压力系数 (郭模型无构造对照) Guo PC Unconstrained", "无量纲"),
     ("depth", "埋深 Depth TVD", "m"),
 )
 
@@ -809,10 +904,16 @@ X_VS_DEPTH_VARS: tuple[tuple[str, str, str], ...] = (
     ("k_bulk", "体热导率 Thermal Cond.", "W/(m·K)"),
     ("op_total", "总古超压 Overpressure Total", "MPa"),
     ("op_comp", "纯欠压实超压 Overpressure Comp", "MPa"),
+    ("op_guo", "生烃超压 (郭小文模型) Guo HC Overpressure", "MPa"),
+    ("op_guo_unc", "生烃超压 (郭模型无构造对照) Guo Unconstrained", "MPa"),
     ("pp", "孔隙压力 Pore Pressure", "MPa"),
+    ("pp_guo", "生烃孔隙压力 (郭小文模型) Guo Pore Pressure", "MPa"),
+    ("pp_guo_unc", "生烃孔隙压力 (郭模型无构造对照) Guo Pp Unconstrained", "MPa"),
     ("hydro", "静水压力 Hydrostatic", "MPa"),
     ("litho", "上覆岩层压力 Lithostatic", "MPa"),
     ("pc", "压力系数 Pressure Coeff", "无量纲"),
+    ("pc_guo", "生烃压力系数 (郭小文模型) Guo Pressure Coeff", "无量纲"),
+    ("pc_guo_unc", "生烃压力系数 (郭模型无构造对照) Guo PC Unconstrained", "无量纲"),
 )
 
 
@@ -894,7 +995,9 @@ def build_custom_burial_figure(
             "temp": (result.snapshot_temps_c, "温度 (°C)", "RdYlBu_r", 1.0),
             "op_total": (result.snapshot_op_total_mpa, "总古超压 (MPa)", "YlOrRd", 1.0),
             "op_comp": (result.snapshot_op_comp_mpa, "纯欠压实超压 (MPa)", "YlOrRd", 1.0),
+            "op_guo": (result.snapshot_op_guo_mpa, "生烃超压 · 郭小文模型 (MPa)", "YlOrRd", 1.0),
             "pc": (result.snapshot_pc, "压力系数", "plasma", 1.0),
+            "pc_guo": (result.snapshot_pc_guo, "生烃压力系数 · 郭小文模型", "plasma", 1.0),
             "phi": (result.snapshot_phi, "孔隙度 (%)", "YlGnBu", 100.0),
         }
         if contour_field in field_map:
@@ -954,6 +1057,41 @@ def build_custom_burial_figure(
     return fig
 
 
+def _resolve_present_depth_trajectory(
+    result: BasinSimulationResult,
+    z_present_m: float,
+) -> tuple[str | None, np.ndarray]:
+    """Trace a rock parcel at present-day depth z_present_m backward through its true burial trajectory."""
+    n = len(result.ages_ma)
+    z_target = max(float(z_present_m), 0.0)
+    matched_fm: str | None = None
+    frac = 0.5
+    best_dist = float("inf")
+    for fm_name in result.formation_names:
+        trc = result.horizon_traces.get(fm_name)
+        if trc is None or len(trc.depth_top_m) == 0:
+            continue
+        z0 = float(trc.depth_top_m[-1])
+        z1 = float(trc.depth_base_m[-1])
+        if not (np.isfinite(z0) and np.isfinite(z1)):
+            continue
+        if z0 - 1e-6 <= z_target <= z1 + 1e-6:
+            matched_fm = fm_name
+            frac = float(np.clip((z_target - z0) / max(z1 - z0, 1e-6), 0.0, 1.0))
+            break
+        dist = min(abs(z_target - z0), abs(z_target - z1))
+        if dist < best_dist:
+            best_dist = dist
+            matched_fm = fm_name
+            frac = 0.0 if z_target < z0 else 1.0
+
+    if matched_fm is None:
+        return None, np.full(n, z_target, dtype=float)
+    trc = result.horizon_traces[matched_fm]
+    z_traj = trc.depth_top_m + frac * (trc.depth_base_m - trc.depth_top_m)
+    return matched_fm, z_traj
+
+
 def _extract_time_series(
     result: BasinSimulationResult,
     formation: str,
@@ -963,30 +1101,68 @@ def _extract_time_series(
 ) -> tuple[np.ndarray, np.ndarray]:
     ages = result.ages_ma
     if formation == "__SPECIFIED_DEPTH__":
-        z_target = float(specified_depth_m or 2000.0)
+        z_present = float(specified_depth_m or 2000.0)
+        matched_fm, z_traj = _resolve_present_depth_trajectory(result, z_present)
         n = len(ages)
         vals = np.full(n, np.nan, dtype=float)
+        snaps_op_guo_unc = (
+            result.snapshot_op_guo_unconstrained_mpa
+            if len(result.snapshot_op_guo_unconstrained_mpa) == n
+            else result.snapshot_op_guo_mpa
+        )
+        snaps_pp_guo_unc = (
+            result.snapshot_pp_guo_unconstrained_mpa
+            if len(result.snapshot_pp_guo_unconstrained_mpa) == n
+            else result.snapshot_pp_guo_mpa
+        )
+        snaps_pc_guo_unc = (
+            result.snapshot_pc_guo_unconstrained
+            if len(result.snapshot_pc_guo_unconstrained) == n
+            else result.snapshot_pc_guo
+        )
         snap_map = {
             "temp_c": result.snapshot_temps_c,
             "ro": result.snapshot_ro,
             "op_total": result.snapshot_op_total_mpa,
             "op_comp": result.snapshot_op_comp_mpa,
+            "op_guo": result.snapshot_op_guo_mpa,
+            "op_guo_unc": snaps_op_guo_unc,
             "pp": result.snapshot_pp_mpa,
+            "pp_guo": result.snapshot_pp_guo_mpa,
+            "pp_guo_unc": snaps_pp_guo_unc,
             "pc": result.snapshot_pc,
+            "pc_guo": result.snapshot_pc_guo,
+            "pc_guo_unc": snaps_pc_guo_unc,
         }
         if var_key == "depth":
-            vals[:] = z_target
-        elif var_key == "op_hc":
+            return ages, z_traj
+        if var_key == "hydro":
             for i in range(n):
+                zi = z_traj[i]
                 zc = result.snapshot_depths_m[i]
-                if len(zc) >= 2 and zc[-1] >= z_target:
-                    vals[i] = np.interp(z_target, zc, result.snapshot_op_total_mpa[i] - result.snapshot_op_comp_mpa[i])
-        elif var_key in snap_map:
+                if np.isfinite(zi) and len(zc) >= 2:
+                    pp_i = np.interp(zi, zc, result.snapshot_pp_mpa[i])
+                    op_i = np.interp(zi, zc, result.snapshot_op_total_mpa[i])
+                    vals[i] = max(pp_i - op_i, 0.0)
+            return ages, vals
+        if var_key == "op_hc":
+            for i in range(n):
+                zi = z_traj[i]
+                zc = result.snapshot_depths_m[i]
+                if np.isfinite(zi) and len(zc) >= 2:
+                    vals[i] = np.interp(zi, zc, result.snapshot_op_total_mpa[i] - result.snapshot_op_comp_mpa[i])
+            return ages, vals
+        if var_key in snap_map:
             snaps = snap_map[var_key]
             for i in range(n):
+                zi = z_traj[i]
                 zc = result.snapshot_depths_m[i]
-                if len(zc) >= 2 and zc[-1] >= z_target:
-                    vals[i] = np.interp(z_target, zc, snaps[i])
+                if np.isfinite(zi) and len(zc) >= 2 and i < len(snaps) and len(snaps[i]) == len(zc):
+                    vals[i] = np.interp(zi, zc, snaps[i])
+            return ages, vals
+        # Fallback for formation-level kinetics/lithostatic traces using owning formation
+        if matched_fm is not None and matched_fm in result.horizon_traces:
+            return _extract_time_series(result, matched_fm, "middle", None, var_key)
         return ages, vals
 
     fm = formation if formation in result.horizon_traces else result.formation_names[-1]
@@ -1023,14 +1199,26 @@ def _extract_time_series(
         arr = trc.overpressure_comp_mpa
     elif var_key == "op_hc":
         arr = trc.overpressure_total_mpa - trc.overpressure_comp_mpa
+    elif var_key == "op_guo":
+        arr = trc.overpressure_guo_mpa if len(trc.overpressure_guo_mpa) == len(ages) else np.zeros_like(ages)
+    elif var_key == "op_guo_unc":
+        arr = trc.overpressure_guo_unconstrained_mpa if len(trc.overpressure_guo_unconstrained_mpa) == len(ages) else trc.overpressure_guo_mpa
     elif var_key == "pp":
         arr = trc.pore_pressure_mpa
+    elif var_key == "pp_guo":
+        arr = trc.pore_pressure_guo_mpa if len(trc.pore_pressure_guo_mpa) == len(ages) else trc.hydrostatic_mpa
+    elif var_key == "pp_guo_unc":
+        arr = trc.pore_pressure_guo_unconstrained_mpa if len(trc.pore_pressure_guo_unconstrained_mpa) == len(ages) else trc.pore_pressure_guo_mpa
     elif var_key == "hydro":
         arr = trc.hydrostatic_mpa
     elif var_key == "litho":
         arr = trc.lithostatic_mpa
     elif var_key == "pc":
         arr = trc.pressure_coeff
+    elif var_key == "pc_guo":
+        arr = trc.pressure_coeff_guo if len(trc.pressure_coeff_guo) == len(ages) else np.ones_like(ages)
+    elif var_key == "pc_guo_unc":
+        arr = trc.pressure_coeff_guo_unconstrained if len(trc.pressure_coeff_guo_unconstrained) == len(ages) else trc.pressure_coeff_guo
     else:
         arr = np.full_like(ages, np.nan)
     return trc.ages_ma, arr
@@ -1054,6 +1242,38 @@ def _draw_horizontal_ro_windows(ax) -> None:
     ax.set_ylim(y_lo, y_hi)
 
 
+def _format_guo_status_note(result: BasinSimulationResult) -> str:
+    """Format a concise Chinese note describing active Guo model branch and expulsion bounds."""
+    meta = getattr(result, "guo_meta", None) or {}
+    if not meta or not meta.get("enabled", True):
+        return ""
+    kinds = list(meta.get("used_kinds") or [])
+    if kinds == ["oil"]:
+        kind_txt = "第二章生油"
+    elif kinds == ["gas_unified"]:
+        kind_txt = "第四章油气统一"
+    elif "oil" in kinds and "gas_unified" in kinds:
+        kind_txt = "第二章生油 + 第四章油气统一"
+    else:
+        mode = meta.get("mode", "auto")
+        kind_txt = {"oil": "第二章生油", "gas_unified": "第四章油气统一"}.get(mode, "自动路由")
+
+    exp_mode = str(meta.get("expulsion_mode", "keep_porosity"))
+    if exp_mode == "none":
+        exp_txt = "自动破裂排烃已关闭"
+    else:
+        case_txt = "情形A" if exp_mode == "keep_porosity" else "情形B"
+        frac_pc = float(meta.get("fracture_pressure_coeff", 2.0))
+        recl_mode = str(meta.get("reclosing_mode", "pressure_coeff"))
+        if recl_mode == "pressure_coeff":
+            recl_pc = float(meta.get("reclosing_pressure_coeff", 1.2))
+            exp_txt = f"破裂排烃({case_txt}) PC≥{frac_pc:.2f} → 再封闭 PC={recl_pc:.2f}"
+        else:
+            dp_res = float(meta.get("post_expulsion_dp_mpa", 0.0))
+            exp_txt = f"破裂排烃({case_txt}) PC≥{frac_pc:.2f} → 残余 ΔP={dp_res:.1f} MPa"
+    return f"郭模型：{kind_txt} | {exp_txt}"
+
+
 def build_x_vs_time_figure(
     result: BasinSimulationResult,
     options: Mapping[str, Any] | None = None,
@@ -1074,7 +1294,14 @@ def build_x_vs_time_figure(
     variables = [v for v in variables if v in meta] or ["temp_c"]
 
     pos_cn = {"top": "顶界", "middle": "中部", "bottom": "底界"}.get(position, "中部")
-    target_title = f"指定深度 {float(spec_depth or 2000.0):g} m" if formation == "__SPECIFIED_DEPTH__" else f"{formation} ({pos_cn})"
+    overlay_fm = formation
+    if formation == "__SPECIFIED_DEPTH__":
+        z_disp = float(spec_depth or 2000.0)
+        matched_fm, _ = _resolve_present_depth_trajectory(result, z_disp)
+        overlay_fm = matched_fm or ""
+        target_title = f"现今深度 {z_disp:g} m（{matched_fm} 内追踪）" if matched_fm else f"现今深度 {z_disp:g} m"
+    else:
+        target_title = f"{formation} ({pos_cn})"
     palette = ["#0F766E", "#DC2626", "#7C3AED", "#1D4ED8", "#D97706", "#0284C7", "#BE123C"]
     linestyles = ["-", "--", "-.", ":", "-", "--", "-."]
     has_ro_mat = ("ro" in variables) and show_mat_win
@@ -1127,6 +1354,15 @@ def build_x_vs_time_figure(
                 ro_ax = ax_u
                 _draw_horizontal_ro_windows(ax_u)
 
+        # Overlay fluid-inclusion / tectonic expulsion markers on matching pressure axis
+        if overlay_fm and getattr(result, "paleo_pressure_diagnostics", None):
+            if any(v in ("pp_guo", "pp_guo_unc", "pp") for v in variables) and "MPa" in unit_axes:
+                all_lines.extend(_overlay_paleo_pressure_points(unit_axes["MPa"], result, [overlay_fm], y_mode="pp"))
+            elif any(v in ("op_guo", "op_guo_unc", "op_total") for v in variables) and "MPa" in unit_axes:
+                all_lines.extend(_overlay_paleo_pressure_points(unit_axes["MPa"], result, [overlay_fm], y_mode="dp"))
+            if any(v in ("pc_guo", "pc_guo_unc", "pc") for v in variables) and "无量纲" in unit_axes:
+                all_lines.extend(_overlay_paleo_pressure_points(unit_axes["无量纲"], result, [overlay_fm], y_mode="pc"))
+
         # Keep maturity bands behind all curves when Ro is on a twin axis
         if ro_ax is not None and ro_ax is not ax:
             base_z = ro_ax.get_zorder()
@@ -1149,9 +1385,13 @@ def build_x_vs_time_figure(
 
         ax.invert_xaxis()
         ax.set_xlabel("地质年代 Age (Ma)", fontsize=13.5)
+        base_title = f"参数随时间演化 (X vs. Time) · {target_title}" if show_labels else "参数随时间演化 (X vs. Time)"
+        has_guo_var = any(v in ("op_guo", "pp_guo", "pc_guo", "op_guo_unc", "pp_guo_unc", "pc_guo_unc") for v in variables)
+        guo_note = _format_guo_status_note(result) if (has_guo_var and show_labels) else ""
+        full_title = f"{base_title}\n{guo_note}" if guo_note else base_title
         ax.set_title(
-            f"参数随时间演化 (X vs. Time) · {target_title}" if show_labels else "参数随时间演化 (X vs. Time)",
-            fontsize=15.0,
+            full_title,
+            fontsize=13.2 if guo_note else 15.0,
             fontweight="bold",
             color="#1E3A5F",
         )
@@ -1177,13 +1417,24 @@ def build_x_vs_time_figure(
             if var_key == "ro" and show_mat_win:
                 ro_ax = ax
                 _draw_horizontal_ro_windows(ax)
+            if overlay_fm and getattr(result, "paleo_pressure_diagnostics", None):
+                if var_key in ("pp_guo", "pp_guo_unc", "pp"):
+                    _overlay_paleo_pressure_points(ax, result, [overlay_fm], y_mode="pp")
+                elif var_key in ("op_guo", "op_guo_unc", "op_total"):
+                    _overlay_paleo_pressure_points(ax, result, [overlay_fm], y_mode="dp")
+                elif var_key in ("pc_guo", "pc_guo_unc", "pc"):
+                    _overlay_paleo_pressure_points(ax, result, [overlay_fm], y_mode="pc")
             ax.grid(True, ls=":", alpha=0.45, color="#94A3B8")
             ax.legend(fontsize=9.5, loc="upper left", framealpha=0.92)
         axes[0].invert_xaxis()
         axes[-1].set_xlabel("地质年代 Age (Ma)", fontsize=13.5)
+        base_title = f"多参数随时间演化 (X vs. Time) · {target_title}" if show_labels else "多参数随时间演化 (X vs. Time)"
+        has_guo_var = any(v in ("op_guo", "pp_guo", "pc_guo", "op_guo_unc", "pp_guo_unc", "pc_guo_unc") for v in variables)
+        guo_note = _format_guo_status_note(result) if (has_guo_var and show_labels) else ""
+        full_title = f"{base_title}\n{guo_note}" if guo_note else base_title
         fig.suptitle(
-            f"多参数随时间演化 (X vs. Time) · {target_title}" if show_labels else "多参数随时间演化 (X vs. Time)",
-            fontsize=15.0,
+            full_title,
+            fontsize=13.2 if guo_note else 15.0,
             fontweight="bold",
             color="#1E3A5F",
         )
@@ -1258,10 +1509,16 @@ def build_x_vs_depth_figure(
                 "k_bulk": result.present_k_bulk,
                 "op_total": result.present_op_total_mpa,
                 "op_comp": result.present_op_comp_mpa,
+                "op_guo": result.present_op_guo_mpa,
+                "op_guo_unc": result.present_op_guo_unconstrained_mpa if len(result.present_op_guo_unconstrained_mpa) == len(result.present_depth_m) else result.present_op_guo_mpa,
                 "pp": result.present_pp_mpa,
+                "pp_guo": result.present_pp_guo_mpa,
+                "pp_guo_unc": result.present_pp_guo_unconstrained_mpa if len(result.present_pp_guo_unconstrained_mpa) == len(result.present_depth_m) else result.present_pp_guo_mpa,
                 "hydro": result.present_hydro_mpa,
                 "litho": result.present_litho_mpa,
                 "pc": result.present_pc,
+                "pc_guo": result.present_pc_guo,
+                "pc_guo_unc": result.present_pc_guo_unconstrained if len(result.present_pc_guo_unconstrained) == len(result.present_depth_m) else result.present_pc_guo,
             }
             return mapping.get(var_key)
         snap_map = {
@@ -1270,8 +1527,11 @@ def build_x_vs_depth_figure(
             "phi_pct": result.snapshot_phi[t_idx] * 100.0,
             "op_total": result.snapshot_op_total_mpa[t_idx],
             "op_comp": result.snapshot_op_comp_mpa[t_idx],
+            "op_guo": result.snapshot_op_guo_mpa[t_idx] if t_idx < len(result.snapshot_op_guo_mpa) else None,
             "pp": result.snapshot_pp_mpa[t_idx],
+            "pp_guo": result.snapshot_pp_guo_mpa[t_idx] if t_idx < len(result.snapshot_pp_guo_mpa) else None,
             "pc": result.snapshot_pc[t_idx],
+            "pc_guo": result.snapshot_pc_guo[t_idx] if t_idx < len(result.snapshot_pc_guo) else None,
         }
         return snap_map.get(var_key)
 
@@ -1540,10 +1800,16 @@ def build_custom_graph_export_tables(
                     "k_bulk": result.present_k_bulk,
                     "op_total": result.present_op_total_mpa,
                     "op_comp": result.present_op_comp_mpa,
+                    "op_guo": result.present_op_guo_mpa,
+                    "op_guo_unc": result.present_op_guo_unconstrained_mpa if len(result.present_op_guo_unconstrained_mpa) == len(result.present_depth_m) else result.present_op_guo_mpa,
                     "pp": result.present_pp_mpa,
+                    "pp_guo": result.present_pp_guo_mpa,
+                    "pp_guo_unc": result.present_pp_guo_unconstrained_mpa if len(result.present_pp_guo_unconstrained_mpa) == len(result.present_depth_m) else result.present_pp_guo_mpa,
                     "hydro": result.present_hydro_mpa,
                     "litho": result.present_litho_mpa,
                     "pc": result.present_pc,
+                    "pc_guo": result.present_pc_guo,
+                    "pc_guo_unc": result.present_pc_guo_unconstrained if len(result.present_pc_guo_unconstrained) == len(result.present_depth_m) else result.present_pc_guo,
                 }.get(var_key)
             return {
                 "temp_c": result.snapshot_temps_c[t_idx],
@@ -1551,8 +1817,11 @@ def build_custom_graph_export_tables(
                 "phi_pct": result.snapshot_phi[t_idx] * 100.0,
                 "op_total": result.snapshot_op_total_mpa[t_idx],
                 "op_comp": result.snapshot_op_comp_mpa[t_idx],
+                "op_guo": result.snapshot_op_guo_mpa[t_idx] if t_idx < len(result.snapshot_op_guo_mpa) else None,
                 "pp": result.snapshot_pp_mpa[t_idx],
+                "pp_guo": result.snapshot_pp_guo_mpa[t_idx] if t_idx < len(result.snapshot_pp_guo_mpa) else None,
                 "pc": result.snapshot_pc[t_idx],
+                "pc_guo": result.snapshot_pc_guo[t_idx] if t_idx < len(result.snapshot_pc_guo) else None,
             }.get(var_key)
 
         headers = ["TVD (m)"]

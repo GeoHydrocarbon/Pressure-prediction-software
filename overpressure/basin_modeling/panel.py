@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QSize, Qt, QTimer, QUrl, Signal
+from shiboken6 import isValid
 from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QDialog,
@@ -22,15 +23,18 @@ from PySide6.QtWidgets import (
     QMenuBar,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ..runtime import application_root, worker_command
+from ..ui_style import cleanup_dialog
 from .dialogs import DefaultParametersDialog, ModelPrinciplesDialog
 from .editors import (
     LithologyMixDialog,
+    PaleoPressureDialog,
     StratigraphyDialog,
     ThermalOptionsDialog,
     TwoColumnCalibrationDialog,
@@ -276,6 +280,7 @@ class BasinModelingPanel(QWidget):
         add_tool("heat_flow", "热流史/SWIT", "heat_flow", "编辑基底热流史与古地表温度 SWIT", self.open_heat_flow_dialog)
         add_tool("ro", "实测Ro", "ro", "编辑实测镜质体反射率 Ro 标定数据", self.open_measured_ro_dialog)
         add_tool("bht", "实测地温BHT", "bht", "编辑实测井底温度 BHT 标定数据", self.open_measured_bht_dialog)
+        add_tool("paleo_p", "古压力/\n构造排烃", "bht", "录入包裹体古压力标定点与构造排烃泄压约束事件", self.open_paleo_pressure_dialog)
         add_sep()
         add_tool("calibrate", "标定反演", "calibrate", "根据实测 Ro / BHT 自动反算古热流史或剥蚀厚度（3 种约束模式）", self.open_inversion_dialog)
         add_sep()
@@ -283,12 +288,16 @@ class BasinModelingPanel(QWidget):
         add_tool("stdbhist", "标准埋藏史\n(StdBhist)", "stdbhist", "设置并绘制 1D 埋藏史、等温线、成熟度与云图", self.open_burial_history_dialog)
         add_tool("xvtime", "参数-时间\n(XvTime)", "xvtime", "设置并绘制一个或多个参数随地质时间演化曲线", self.open_x_vs_time_dialog)
         add_tool("xvdepth", "参数-深度\n(XvDepth)", "xvdepth", "设置并绘制一个或多个参数随深度剖面（含 Ro/BHT 标定）", self.open_x_vs_depth_dialog)
+        strip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        strip.setFixedHeight(78)
         strip_layout.addStretch()
         root.addWidget(strip)
 
         # 3. Compact status bar
         status_frame = QFrame()
         status_frame.setObjectName("basinStatusBar")
+        status_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        status_frame.setFixedHeight(32)
         status_frame.setStyleSheet("#basinStatusBar { background: #EEF2F6; border-top: 1px solid #CBD5E1; }")
         status_row = QHBoxLayout(status_frame)
         status_row.setProperty("preserveMargins", True)
@@ -314,11 +323,15 @@ class BasinModelingPanel(QWidget):
 
         self.scope_badge = QLabel("默认参数：项目全局默认")
         self.scope_badge.setObjectName("statusMessage")
+        self.scope_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.scope_badge.setStyleSheet(
             "background: #E2E8F0; color: #334155; border-radius: 3px; padding: 1px 7px; font-size: 11px;"
         )
         status_row.addWidget(self.scope_badge)
         root.addWidget(status_frame)
+        root.addStretch(1)
+        self.menubar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.menubar.setFixedHeight(28)
 
         self._refresh_header_and_badges()
 
@@ -346,6 +359,7 @@ class BasinModelingPanel(QWidget):
         self._add_action(m_input, "热流史与古地表温度 (Heat Flow / SWIT)…", self.open_heat_flow_dialog)
         self._add_action(m_input, "实测 Ro 标定数据 (Measured Ro)…", self.open_measured_ro_dialog)
         self._add_action(m_input, "实测地温 BHT (Measured BHT)…", self.open_measured_bht_dialog)
+        self._add_action(m_input, "古压力与构造排烃约束点 (Paleo-Pressure)…", self.open_paleo_pressure_dialog)
 
         # 3. 模型与默认参数
         m_params = self.menubar.addMenu("模型与默认参数(&P)")
@@ -353,6 +367,7 @@ class BasinModelingPanel(QWidget):
         self._add_action(m_params, "8 端元岩性物性库 (Mix Param)…", lambda: self.open_default_parameters_dialog(0))
         self._add_action(m_params, "流体与岩石力学常数…", lambda: self.open_default_parameters_dialog(1))
         self._add_action(m_params, "干酪根动力学参数库…", lambda: self.open_default_parameters_dialog(2))
+        self._add_action(m_params, "郭小文生烃增压模型设置…", lambda: self.open_default_parameters_dialog(4))
         m_params.addSeparator()
         self._add_action(m_params, "将当前井参数设为项目全局默认", self.promote_current_to_global_defaults)
         self._add_action(m_params, "恢复 BasinMod 标准默认参数", self.reset_current_to_standard_defaults)
@@ -429,7 +444,9 @@ class BasinModelingPanel(QWidget):
         ev_n = len(self._current_payload.get("events", []))
         ro_n = len(self._current_payload.get("observed_ro", []))
         bht_n = len(self._current_payload.get("observed_bht", []))
-        self.well_badge.setText(f"当前井：{wname} ({ev_n}层 · {ro_n}Ro · {bht_n}BHT)")
+        pp_n = len(self._current_payload.get("paleo_pressure_points", []))
+        extra_pp = f" · {pp_n}古压" if pp_n else ""
+        self.well_badge.setText(f"当前井：{wname} ({ev_n}层 · {ro_n}Ro · {bht_n}BHT{extra_pp})")
 
         # Update parent dialog title when hosted in module_dialogs[9]
         parent = self.parentWidget()
@@ -555,6 +572,7 @@ class BasinModelingPanel(QWidget):
             "source_rock": self.open_stratigraphy_dialog,
             "ro": self.open_measured_ro_dialog,
             "bht": self.open_measured_bht_dialog,
+            "paleo_pressure": self.open_paleo_pressure_dialog,
         }
         fn = dispatch.get(key)
         if fn is not None:
@@ -612,13 +630,16 @@ class BasinModelingPanel(QWidget):
         if self.process is not None:
             return
         dlg = StratigraphyDialog(self._current_payload, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        existing_mix = deepcopy(self._current_payload.get("custom_lithologies") or {})
-        for e in self._current_payload.get("events", []):
-            if str(e.get("event_type", "F")).upper() == "F" and e.get("lithology_mix"):
-                existing_mix.setdefault(str(e.get("name", "")), deepcopy(e.get("lithology_mix") or {}))
-        events, source_rocks = dlg.collect(existing_mix)
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            existing_mix = deepcopy(self._current_payload.get("custom_lithologies") or {})
+            for e in self._current_payload.get("events", []):
+                if str(e.get("event_type", "F")).upper() == "F" and e.get("lithology_mix"):
+                    existing_mix.setdefault(str(e.get("name", "")), deepcopy(e.get("lithology_mix") or {}))
+            events, source_rocks = dlg.collect(existing_mix)
+        finally:
+            cleanup_dialog(dlg)
         self._current_payload["events"] = events
         self._current_payload["source_rocks"] = source_rocks
         self._refresh_header_and_badges()
@@ -629,10 +650,14 @@ class BasinModelingPanel(QWidget):
         if self.process is not None:
             return
         dlg = LithologyMixDialog(self._current_payload, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        mix_map = dlg.collect_mix_map()
-        self._current_payload["custom_lithologies"] = dlg.collect_custom_lithologies()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            mix_map = dlg.collect_mix_map()
+            custom_liths = dlg.collect_custom_lithologies()
+        finally:
+            cleanup_dialog(dlg)
+        self._current_payload["custom_lithologies"] = custom_liths
         for ev in self._current_payload.get("events", []):
             if str(ev.get("event_type", "F")).upper() == "F":
                 l_key = str(ev.get("lithology_name") or ev.get("name") or "")
@@ -647,9 +672,14 @@ class BasinModelingPanel(QWidget):
         if self.process is not None:
             return
         dlg = ThermalOptionsDialog(self._current_payload, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        th = dlg.collect_thermal_settings()
+        jump_inversion = False
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            th = dlg.collect_thermal_settings()
+            jump_inversion = bool(getattr(dlg, "open_inversion_requested", False))
+        finally:
+            cleanup_dialog(dlg)
         self._current_payload["heat_flow_history"] = th["heat_flow_history"]
         self._current_payload["surface_temp_history"] = th["surface_temp_history"]
         self._current_payload["gradient_history"] = th["gradient_history"]
@@ -662,7 +692,7 @@ class BasinModelingPanel(QWidget):
         self.status.setText(
             f"已更新热史设置（模型：{th['thermal_model']}，SWIT={th['surface_temp_c']:.1f} °C）。"
         )
-        if getattr(dlg, "open_inversion_requested", False):
+        if jump_inversion:
             self.open_inversion_dialog("paleo_hf")
 
     def open_measured_ro_dialog(self) -> None:
@@ -678,14 +708,19 @@ class BasinModelingPanel(QWidget):
             enable_inversion_jump=True,
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        pairs = dlg.collect_pairs()
+        jump_inversion = False
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            pairs = dlg.collect_pairs()
+            jump_inversion = bool(getattr(dlg, "open_inversion_requested", False))
+        finally:
+            cleanup_dialog(dlg)
         self._current_payload["observed_ro"] = [{"tvd_m": z, "ro": v} for z, v in pairs]
         self._refresh_header_and_badges()
         self.save_current_well_to_project(emit_signal=True)
         self.status.setText(f"已更新实测 Ro 标定数据（{len(pairs)} 点）。")
-        if getattr(dlg, "open_inversion_requested", False):
+        if jump_inversion:
             self.open_inversion_dialog("paleo_hf")
 
     def open_measured_bht_dialog(self) -> None:
@@ -701,15 +736,75 @@ class BasinModelingPanel(QWidget):
             enable_inversion_jump=True,
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        pairs = dlg.collect_pairs()
+        jump_inversion = False
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            pairs = dlg.collect_pairs()
+            jump_inversion = bool(getattr(dlg, "open_inversion_requested", False))
+        finally:
+            cleanup_dialog(dlg)
         self._current_payload["observed_bht"] = [{"tvd_m": z, "temp_c": t} for z, t in pairs]
         self._refresh_header_and_badges()
         self.save_current_well_to_project(emit_signal=True)
         self.status.setText(f"已更新实测地温 BHT 数据（{len(pairs)} 点）。")
-        if getattr(dlg, "open_inversion_requested", False):
+        if jump_inversion:
             self.open_inversion_dialog("joint_bht_ro")
+
+    def _formation_depth_ranges(self) -> dict[str, tuple[float, float]]:
+        out: dict[str, tuple[float, float]] = {}
+        z_cur = 0.0
+        for e in self._current_payload.get("events", []):
+            if str(e.get("event_type", "F")).upper() != "F":
+                continue
+            name = str(e.get("name", "")).strip()
+            if not name:
+                continue
+            top_v = float(e["top_depth_m"]) if e.get("top_depth_m") is not None else z_cur
+            thick_v = float(e.get("present_thick_m") or 0.0)
+            out[name] = (top_v, top_v + thick_v)
+            z_cur = top_v + thick_v
+        return out
+
+    def open_paleo_pressure_dialog(self) -> None:
+        if self.process is not None:
+            return
+        fm_events = [
+            e
+            for e in self._current_payload.get("events", [])
+            if str(e.get("event_type", "F")).upper() == "F" and str(e.get("name", "")).strip()
+        ]
+        fm_names = [str(e.get("name", "")).strip() for e in fm_events]
+        fm_ages = {
+            str(e.get("name", "")).strip(): float(e["begin_age_ma"])
+            for e in fm_events
+            if e.get("begin_age_ma") is not None
+        }
+        src_fms = [
+            str(sr.get("formation", "")).strip()
+            for sr in self._current_payload.get("source_rocks", [])
+            if str(sr.get("formation", "")).strip()
+        ]
+        dlg = PaleoPressureDialog(
+            self._current_payload.get("well_name", ""),
+            fm_names,
+            self._current_payload.get("paleo_pressure_points", []),
+            parent=self,
+            source_formations=src_fms,
+            formation_ages=fm_ages,
+            formation_depths=self._formation_depth_ranges(),
+        )
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            pts = dlg.collect_points()
+        finally:
+            cleanup_dialog(dlg)
+        self._current_payload["paleo_pressure_points"] = pts
+        self._refresh_header_and_badges()
+        self.save_current_well_to_project(emit_signal=True)
+        tec_n = sum(1 for p in pts if p.get("role") == "tectonic_expulsion")
+        self.status.setText(f"已更新古压力与构造排烃约束点（共 {len(pts)} 点，其中构造泄压 {tec_n} 点）。")
 
     def open_inversion_dialog(self, initial_mode: str = "paleo_hf") -> None:
         if self.process is not None:
@@ -735,8 +830,7 @@ class BasinModelingPanel(QWidget):
             bht_txt = f"，BHT RMSE = {after_m['bht_rmse']:.2f} °C" if after_m.get("bht_rmse") is not None else ""
             self.status.setText(f"已应用反演标定结果到当前井（{ro_txt}{bht_txt}）。")
         finally:
-            dlg.screen_guard.detach()
-            dlg.deleteLater()
+            cleanup_dialog(dlg)
 
     # ---- Default Parameters & Model Principles Dialogs ----
     def open_default_parameters_dialog(self, initial_tab: int = 0) -> None:
@@ -751,15 +845,19 @@ class BasinModelingPanel(QWidget):
             options=cur["options"],
             parent=self,
         )
-        dlg.tabs.setCurrentIndex(initial_tab)
-        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.apply_scope == "cancel":
-            return
-        updated = dlg.collect_result(cur["options"])
+        try:
+            dlg.tabs.setCurrentIndex(initial_tab)
+            if dlg.exec() != QDialog.DialogCode.Accepted or dlg.apply_scope == "cancel":
+                return
+            updated = dlg.collect_result(cur["options"])
+            apply_scope = dlg.apply_scope
+        finally:
+            cleanup_dialog(dlg)
         self._current_payload["lithology_library"] = deepcopy(updated["lithology_library"])
         self._current_payload["fluid_constants"] = deepcopy(updated["fluid_constants"])
         self._current_payload["kinetic_presets"] = deepcopy(updated["kinetic_presets"])
         self._current_payload["options"] = deepcopy(updated["options"])
-        if dlg.apply_scope == "global":
+        if apply_scope == "global":
             self.global_defaults = normalize_global_defaults(updated)
             self.status.setText("已将修改后的默认物理参数设为「项目全局默认」，并应用到当前井。")
         else:
@@ -799,8 +897,11 @@ class BasinModelingPanel(QWidget):
             kinetic_presets=cur["kinetic_presets"],
             parent=self,
         )
-        dlg.nav.setCurrentRow(initial_page)
-        dlg.exec()
+        try:
+            dlg.nav.setCurrentRow(initial_page)
+            dlg.exec()
+        finally:
+            cleanup_dialog(dlg)
 
     # ---- Graph Setup Dialogs (StdBhist / XvTime / XvDepth) ----
     def _formation_names(self) -> list[str]:
@@ -817,19 +918,31 @@ class BasinModelingPanel(QWidget):
         if self.process is not None:
             return
         dlg = BurialHistoryDialog(self._formation_names(), self._last_graph_options.get("burial"), parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        opts = dlg.options()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            opts = dlg.options()
+        finally:
+            cleanup_dialog(dlg)
         self._last_graph_options["burial"] = deepcopy(opts)
         self.request_graph("burial", opts)
 
     def open_x_vs_time_dialog(self) -> None:
         if self.process is not None:
             return
-        dlg = XvsTimeDialog(self._formation_names(), self._primary_source_name(), self._last_graph_options.get("x_vs_time"), parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        opts = dlg.options()
+        dlg = XvsTimeDialog(
+            self._formation_names(),
+            self._primary_source_name(),
+            self._last_graph_options.get("x_vs_time"),
+            parent=self,
+            formation_depths=self._formation_depth_ranges(),
+        )
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            opts = dlg.options()
+        finally:
+            cleanup_dialog(dlg)
         self._last_graph_options["x_vs_time"] = deepcopy(opts)
         self.request_graph("x_vs_time", opts)
 
@@ -839,9 +952,12 @@ class BasinModelingPanel(QWidget):
         ages = [float(e["begin_age_ma"]) for e in self._current_payload.get("events", []) if e.get("begin_age_ma") is not None]
         max_age = max(ages) if ages else 65.0
         dlg = XvsDepthDialog(max_age, self._last_graph_options.get("x_vs_depth"), parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        opts = dlg.options()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            opts = dlg.options()
+        finally:
+            cleanup_dialog(dlg)
         self._last_graph_options["x_vs_depth"] = deepcopy(opts)
         self.request_graph("x_vs_depth", opts)
 
@@ -869,13 +985,22 @@ class BasinModelingPanel(QWidget):
             if view.graph_kind == "burial":
                 d = BurialHistoryDialog(result.formation_names, view.graph_options, parent=self)
             elif view.graph_kind == "x_vs_time":
-                d = XvsTimeDialog(result.formation_names, self._primary_source_name(), view.graph_options, parent=self)
+                d = XvsTimeDialog(
+                    result.formation_names,
+                    self._primary_source_name(),
+                    view.graph_options,
+                    parent=self,
+                    formation_depths=self._formation_depth_ranges(),
+                )
             else:
                 d = XvsDepthDialog(float(result.ages_ma[0]) if len(result.ages_ma) else 65.0, view.graph_options, parent=self)
-            if d.exec() == QDialog.DialogCode.Accepted:
-                view.graph_options = d.options()
-                self._last_graph_options[view.graph_kind] = deepcopy(view.graph_options)
-                view.redraw()
+            try:
+                if d.exec() == QDialog.DialogCode.Accepted:
+                    view.graph_options = d.options()
+                    self._last_graph_options[view.graph_kind] = deepcopy(view.graph_options)
+                    view.redraw()
+            finally:
+                cleanup_dialog(d)
 
         view = BasinCustomGraphView(
             graph_kind,
@@ -1118,26 +1243,34 @@ class BasinModelingPanel(QWidget):
         if code == 0 and self.completed and self.completed.get("path") and isinstance(self.completed.get("summary"), dict):
             run_path = Path(self.completed["path"])
             summary = self.completed["summary"]
-            self.last_run_dir = run_path
-            self._last_run_signature = getattr(self, "_inflight_signature", "")
-            th = summary.get("thermal_summary", {})
-            ro = summary.get("ro_calibration", {})
-            ro_msg = f"，Ro RMSE={ro['rmse']:.4f}%" if ro.get("rmse") is not None else ""
-            self.status.setText(
-                f"模拟完成：最大厚度误差 {summary.get('max_thickness_error_m', 0.0):.2f} m，"
-                f"底界温度 {th.get('bottom_temp_c', 0.0):.2f} °C{ro_msg}。"
-            )
-            self._suppress_default_overview_once = pending_graph is not None
-            try:
-                self.resultReady.emit(str(run_path), summary)
-            finally:
-                self._suppress_default_overview_once = False
-            if pending_graph is not None:
-                g_kind, g_opts = pending_graph
+            inflight_sig = getattr(self, "_inflight_signature", "")
+
+            def _deliver_completed() -> None:
+                if not isValid(self):
+                    return
+                self.last_run_dir = run_path
+                self._last_run_signature = inflight_sig
+                th = summary.get("thermal_summary", {})
+                ro = summary.get("ro_calibration", {})
+                ro_msg = f"，Ro RMSE={ro['rmse']:.4f}%" if ro.get("rmse") is not None else ""
+                self.status.setText(
+                    f"模拟完成：最大厚度误差 {summary.get('max_thickness_error_m', 0.0):.2f} m，"
+                    f"底界温度 {th.get('bottom_temp_c', 0.0):.2f} °C{ro_msg}。"
+                )
+                self._suppress_default_overview_once = pending_graph is not None
                 try:
-                    self._open_custom_graph_in_mdi(g_kind, g_opts, run_path)
-                except Exception as exc:
-                    self.status.setText(f"模拟完成，但绘图失败：{exc}")
+                    self.resultReady.emit(str(run_path), summary)
+                finally:
+                    self._suppress_default_overview_once = False
+                if pending_graph is not None:
+                    g_kind, g_opts = pending_graph
+                    try:
+                        self._open_custom_graph_in_mdi(g_kind, g_opts, run_path)
+                    except Exception as exc:
+                        self.status.setText(f"模拟完成，但绘图失败：{exc}")
+
+            # Defer heavy MDI/canvas widget construction out of QProcess::finished / QWinEventNotifier frame.
+            QTimer.singleShot(0, _deliver_completed)
         else:
             detail = self.worker_error
             if not detail and self.stderr.strip():

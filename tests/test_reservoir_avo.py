@@ -68,7 +68,7 @@ def _make_synthetic_modeling_result():
         "rows": [[None if (isinstance(v, float) and not np.isfinite(v)) else v for v in row] for row in out.to_numpy().tolist()],
     }
     result = {
-        "kind": "well_rock_physics",
+        "kind": "well_log",
         "title": "Well-AVO · 储层基线模型",
         "well": "Well-AVO",
         "scheme_name": "储层基线模型",

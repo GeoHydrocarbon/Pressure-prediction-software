@@ -13,9 +13,9 @@ from .plane_attribute import load_preview
 class PlaneLayers:
     def init_plane_layers(self,layout):
         self.plane_layers=[];self.plane_cache=OrderedDict();self.updating_layers=False
-        self.plane_controls=QWidget();box=QVBoxLayout(self.plane_controls);box.setContentsMargins(0,0,0,0)
+        self.plane_controls=QWidget();box=QVBoxLayout(self.plane_controls);box.setProperty('preserveMargins',True);box.setContentsMargins(0,0,0,0);box.setSpacing(3)
         header=QHBoxLayout();header.addWidget(QLabel('平面属性图层'),1);self.layer_style_button=QPushButton('图层样式与顺序…');header.addWidget(self.layer_style_button);box.addLayout(header)
-        self.layer_list=QListWidget();self.layer_list.setMaximumHeight(84);box.addWidget(self.layer_list)
+        self.layer_list=QListWidget();self.layer_list.setMaximumHeight(54);box.addWidget(self.layer_list)
         self.style_dialog=QDialog(self);self.style_dialog.setWindowTitle('平面图层样式');self.style_dialog.resize(620,250)
         style_layout=QVBoxLayout(self.style_dialog);self.style_caption=QLabel();self.style_caption.setWordWrap(True);style_layout.addWidget(self.style_caption)
         row=FlowLayout();style_layout.addLayout(row)

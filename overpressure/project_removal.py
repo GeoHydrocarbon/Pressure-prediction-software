@@ -89,6 +89,14 @@ def plan_removal(project,record,layers):
     elif record.get('result'):
         ws['results']=[r for r in ws.get('results',[]) if key(r['path'])!=target]
         if key(pd.get('pressure_result',''))==target:pd['pressure_result']=''
+        removed_curves=0
+        for well in pd['wells']:
+            before=len(well.get('curves',[]))
+            well['curves']=[c for c in well.get('curves',[]) if not (c.get('role')=='prediction' and key(c.get('result',''))==target)]
+            removed_curves+=before-len(well['curves'])
+        if removed_curves:
+            effects['spatial']=True
+            effects['messages'].append(f'同步清理对应井下的 {removed_curves} 条预测压力曲线引用')
         clear_model_selectors()
     elif record.get('seismic_source') or record.get('extra_volume'):
         ws['section_views']=[r for r in ws.get('section_views',[]) if key(r['source'])!=target]

@@ -95,4 +95,111 @@ class WellLibraryTests(unittest.TestCase):
         with segyio.open(str(out/'pressure.sgy'),ignore_geometry=True) as f:
             values=np.array(f.trace[0]);np.testing.assert_allclose(values[[0,2]], [25.,25.02],atol=1e-4)
 
+    def test_ml_prediction_auto_registers_under_well_and_is_isolated_from_training(self):
+        import os
+        from PySide6.QtWidgets import QApplication
+        from overpressure.gui import MainWindow
+        from overpressure.data import sha256_file
+
+        # Write project YAML and simulate two completed prediction outputs (MLP & XGBoost)
+        self.project.path.write_text(yaml.safe_dump(self.project.settings, allow_unicode=True, sort_keys=False), encoding='utf-8')
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        app = QApplication.instance() or QApplication([])
+        w = MainWindow(self.project.path)
+        self.addCleanup(w.close)
+
+        def _make_pred_run(tag: str, algo: str, pred_val: float) -> Path:
+            from overpressure.modules.wells import _attach_pressure_coefficient
+            model_dir = self.folder / f'model_{tag}'
+            model_dir.mkdir(exist_ok=True)
+            (model_dir / 'manifest.json').write_text(
+                json.dumps({'algorithm': algo, 'display_name': f'{algo.upper()}-模型', 'purpose': 'production'}),
+                encoding='utf-8',
+            )
+            res_dir = self.folder / f'pred_{tag}'
+            per_well_dir = res_dir / 'per_well'
+            per_well_dir.mkdir(parents=True, exist_ok=True)
+            csv_path = per_well_dir / '001_C_predictions.csv'
+            df_pred = pd.DataFrame({'well': ['C', 'C'], 'Depth': [2000.0, 3000.0], 'Pp_pred': [pred_val, pred_val + 10.0]})
+            _attach_pressure_coefficient(df_pred, fluid_density=1.03, gravity=9.8)
+            np.testing.assert_allclose(df_pred['P_h'], [1.03 * 9.8 * 2.0, 1.03 * 9.8 * 3.0], rtol=1e-12)
+            np.testing.assert_allclose(df_pred['pressure_coefficient'], df_pred['Pp_pred'] / df_pred['P_h'], rtol=1e-12)
+            df_pred.to_csv(csv_path, index=False)
+            (res_dir / 'metrics.json').write_text(
+                json.dumps({
+                    'status': 'completed',
+                    'model': str(model_dir),
+                    'fluid_density': 1.03,
+                    'gravity': 9.8,
+                    'per_well_files': [{
+                        'well': 'C',
+                        'path': 'per_well/001_C_predictions.csv',
+                        'sha256': sha256_file(csv_path),
+                        'rows': 2,
+                        'valid_points': 2,
+                        'depth_min': 2000.0,
+                        'depth_max': 3000.0,
+                        'has_pressure_coefficient': True,
+                        'evaluation_role': 'independent_well',
+                    }],
+                }),
+                encoding='utf-8',
+            )
+            return res_dir
+
+        # Default fluid density in WellPredictionPanel is 1.03 g/cm^3
+        self.assertAlmostEqual(w.well_prediction.fluid_density.value(), 1.03, places=4)
+        self.assertAlmostEqual(w.well_prediction.library_fluid_density.value(), 1.03, places=4)
+
+        res_mlp_1 = _make_pred_run('mlp1', 'mlp', 25.0)
+        res_mlp_2 = _make_pred_run('mlp2', 'mlp', 26.5)
+        res_xgb = _make_pred_run('xgb', 'xgboost', 27.0)
+
+        # Register MLP v1, then MLP v2 (should overwrite same algorithm), then XGBoost (should coexist)
+        self.assertEqual(w.register_ml_prediction_curves(res_mlp_1), ['C'])
+        self.assertEqual(w.register_ml_prediction_curves(res_mlp_2), ['C'])
+        self.assertEqual(w.register_ml_prediction_curves(res_xgb), ['C'])
+
+        well_c = next(item for item in w.library.wells if item['name'] == 'C')
+        pred_curves = {c['name']: c for c in well_c['curves'] if c.get('role') == 'prediction'}
+        self.assertEqual(
+            set(pred_curves.keys()),
+            {'预测压力·MLP', '预测压力系数·MLP', '预测压力·XGBoost', '预测压力系数·XGBoost'},
+        )
+        # Same algorithm overwritten with latest run
+        self.assertEqual(Path(pred_curves['预测压力·MLP']['result']), res_mlp_2)
+        self.assertEqual(Path(pred_curves['预测压力系数·MLP']['result']), res_mlp_2)
+        self.assertEqual(pred_curves['预测压力系数·MLP']['column'], 'pressure_coefficient')
+        self.assertEqual(pred_curves['预测压力系数·MLP']['unit'], '无量纲')
+        self.assertAlmostEqual(pred_curves['预测压力系数·MLP']['fluid_density'], 1.03, places=4)
+        self.assertEqual(Path(pred_curves['预测压力·XGBoost']['result']), res_xgb)
+        self.assertEqual(Path(pred_curves['预测压力系数·XGBoost']['result']), res_xgb)
+
+        # Must NEVER appear in training feature list or target pressure dropdown
+        feat_items = [w.library.feature_list.item(i).text() for i in range(w.library.feature_list.count())]
+        target_items = [w.library.target.itemText(i) for i in range(w.library.target.count())]
+        for cname in ('预测压力·MLP', '预测压力系数·MLP', '预测压力·XGBoost', '预测压力系数·XGBoost'):
+            self.assertNotIn(cname, feat_items)
+            self.assertNotIn(cname, target_items)
+
+        # Must appear under well 'C' in left project tree with source details
+        entries = w.shell.entries()
+        well_c_node = next(rec for lbl, rec in entries['井'] if lbl == 'C')
+        child_map = {lbl: rec for lbl, rec in well_c_node['children']}
+        self.assertIn('预测压力·MLP', child_map)
+        self.assertIn('预测压力系数·MLP', child_map)
+        self.assertIn('预测压力·XGBoost', child_map)
+        self.assertIn('预测压力系数·XGBoost', child_map)
+        self.assertIn('MLP-模型', child_map['预测压力·MLP'].get('details', ''))
+        self.assertIn('1.03 g/cm³', child_map['预测压力系数·MLP'].get('details', ''))
+
+        # Even if manually requested in read_library_frame, prediction role is strictly rejected
+        proj_with_preds = Project(self.project.path, deepcopy(self.project.settings))
+        proj_with_preds.settings['project_data']['wells'] = deepcopy(w.library.wells)
+        with self.assertRaisesRegex(ValueError, '防止数据泄露'):
+            read_library_frame(proj_with_preds, ['C'], ['预测压力·MLP'], require_labels=False)
+        with self.assertRaisesRegex(ValueError, '防止数据泄露'):
+            read_library_frame(proj_with_preds, ['C'], ['预测压力系数·MLP'], require_labels=False)
+        app.processEvents()
+
 if __name__=='__main__':unittest.main()

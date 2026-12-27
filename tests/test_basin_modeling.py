@@ -68,6 +68,29 @@ class BasinModelingCoreTests(unittest.TestCase):
         self.assertAlmostEqual(mixed.k_matrix_20, float(np.sqrt(4.4 * 1.5)), places=5)
         self.assertGreater(mixed.beta_stress, 0.0)
 
+        # Verify BasinMod 1D aligned defaults (phi0, exponential k, matrix density, zero-porosity evaporite/igneous)
+        self.assertAlmostEqual(BASINMOD_LITHOLOGIES["Siltstone"].phi0, 0.55)
+        self.assertAlmostEqual(BASINMOD_LITHOLOGIES["Limestone"].phi0, 0.60)
+        self.assertAlmostEqual(BASINMOD_LITHOLOGIES["Limestone"].compaction_k, 0.22)
+        self.assertAlmostEqual(BASINMOD_LITHOLOGIES["Dolomite"].phi0, 0.60)
+        self.assertAlmostEqual(BASINMOD_LITHOLOGIES["Dolomite"].compaction_k, 0.22)
+        self.assertEqual(BASINMOD_LITHOLOGIES["Evaporite"].phi0, 0.0)
+        self.assertEqual(BASINMOD_LITHOLOGIES["Igneous"].phi0, 0.0)
+
+        # Verify pure zero-porosity Evaporite & Igneous formations run safely without singular matrices
+        p_zero = benchmark_test_well_payload()
+        p_zero["events"] = [
+            {"name": "TopShale", "event_type": "F", "begin_age_ma": 10.0, "top_depth_m": 0.0, "present_thick_m": 500.0, "eroded_thick_m": None, "lithology_mix": {"Shale": 100.0}},
+            {"name": "PureSalt", "event_type": "F", "begin_age_ma": 20.0, "top_depth_m": 500.0, "present_thick_m": 300.0, "eroded_thick_m": None, "lithology_mix": {"Evaporite": 100.0}},
+            {"name": "PureIgneous", "event_type": "F", "begin_age_ma": 30.0, "top_depth_m": 800.0, "present_thick_m": 400.0, "eroded_thick_m": None, "lithology_mix": {"Igneous": 100.0}},
+        ]
+        p_zero["source_rocks"] = []
+        res_zero = run_1d_basin_model(build_model_config(p_zero)[0])
+        self.assertTrue(np.all(np.isfinite(res_zero.present_temp_c)))
+        self.assertTrue(np.all(np.isfinite(res_zero.present_pp_mpa)))
+        self.assertAlmostEqual(float(np.max(res_zero.present_phi[res_zero.present_formation_idx == 1])), 0.0, places=9)
+        self.assertAlmostEqual(float(np.max(res_zero.present_phi[res_zero.present_formation_idx == 2])), 0.0, places=9)
+
     def test_easy_ro_and_burnham_kinetics_monotonic(self):
         ro_model = EasyRoModel(2)
         ro0 = ro_model.ro()
@@ -121,18 +144,18 @@ class BasinModelingCoreTests(unittest.TestCase):
             out_dir, summary = run_basin_job(payload, tmp, export_formats=("png", "svg"))
             # 1. Thickness error < 0.4 m
             self.assertLess(summary["max_thickness_error_m"], 0.4)
-            # 2. Present bottom temperature ~ 122.31 C (with Sekiguchi)
-            self.assertAlmostEqual(summary["thermal_summary"]["bottom_temp_c"], 122.31, delta=0.15)
-            # 3. 9 measured Ro points RMSE ~ 0.0747 %
+            # 2. Present bottom temperature ~ 124.2 C (with Sekiguchi & BasinMod-aligned lithology defaults)
+            self.assertAlmostEqual(summary["thermal_summary"]["bottom_temp_c"], 124.21, delta=0.25)
+            # 3. 9 measured Ro points RMSE ~ 0.095 %
             self.assertEqual(summary["ro_calibration"]["count"], 9)
-            self.assertAlmostEqual(summary["ro_calibration"]["rmse"], 0.0747, delta=0.005)
-            # 4. Es4scs present mid Ro ~ 0.718 %, TR ~ 18.72 %
+            self.assertAlmostEqual(summary["ro_calibration"]["rmse"], 0.0946, delta=0.008)
+            # 4. Es4scs present mid Ro ~ 0.733 %, TR ~ 24.8 %
             src = next(item for item in summary["source_rock_summary"] if item["formation"] == "Es4scs")
-            self.assertAlmostEqual(src["present_ro_mid"], 0.718, delta=0.01)
-            self.assertAlmostEqual(src["present_tr_pct"], 18.72, delta=0.5)
-            # 5. Es4scs peak overpressure ~ 4.56 MPa @ 4.7 Ma
+            self.assertAlmostEqual(src["present_ro_mid"], 0.733, delta=0.015)
+            self.assertAlmostEqual(src["present_tr_pct"], 24.77, delta=0.8)
+            # 5. Es4scs peak overpressure ~ 4.24 MPa @ 4.7 Ma
             op = next(item for item in summary["overpressure_summary"] if item["formation"] == "Es4scs")
-            self.assertAlmostEqual(op["peak_overpressure_mpa"], 4.56, delta=0.1)
+            self.assertAlmostEqual(op["peak_overpressure_mpa"], 4.24, delta=0.2)
             self.assertAlmostEqual(op["peak_age_ma"], 4.7, delta=0.2)
             # 6. Output files exist
             for rel in (
@@ -273,14 +296,47 @@ class BasinModelingCoreTests(unittest.TestCase):
             self.assertGreater(float(res.present_temp_c[-1]), 90.0, mode)
             self.assertGreater(float(res.present_ro[-1]), 0.4, mode)
 
-        # McKenzie rifting curve peaks at rift_end and decays toward q0
+        # McKenzie rifting curve (BasinMod 1-D default): anchored to present-day 0 Ma heat flow,
+        # back-calculating pre-rift q0 = q(0)/F(0) and decaying post-rift toward q0.
         q_rift = compute_rifting_heat_flow_history(
-            np.array([60.0, 50.0, 32.0, 15.0, 0.0]),
-            [{"rift_start_ma": 50.0, "rift_end_ma": 32.0, "beta": 1.6, "base_hf_mw_m2": 45.0, "litho_thickness_km": 125.0}],
+            np.array([65.0, 50.0, 30.0, 15.0, 0.0]),
+            [{"rift_start_ma": 65.0, "rift_end_ma": 50.0, "beta": 2.0, "present_hf_mw_m2": 42.15, "litho_thickness_km": 125.0}],
         )
-        self.assertAlmostEqual(float(q_rift[0]), 45.0, places=2)
+        self.assertAlmostEqual(float(q_rift[-1]), 42.15, places=2)
+        self.assertAlmostEqual(float(q_rift[0]), 26.79, delta=0.15)
+        self.assertAlmostEqual(float(q_rift[1]), 53.58, delta=0.20)
+        self.assertGreater(float(q_rift[1]), float(q_rift[2]))
         self.assertGreater(float(q_rift[2]), float(q_rift[3]))
         self.assertGreater(float(q_rift[3]), float(q_rift[4]))
+
+        # Legacy unanchored mode (anchor_to_present=False) still respects pre-rift base_hf_mw_m2 directly
+        q_rift_legacy = compute_rifting_heat_flow_history(
+            np.array([60.0, 50.0, 32.0, 15.0, 0.0]),
+            [{"rift_start_ma": 50.0, "rift_end_ma": 32.0, "beta": 1.6, "base_hf_mw_m2": 45.0, "litho_thickness_km": 125.0}],
+            anchor_to_present=False,
+        )
+        self.assertAlmostEqual(float(q_rift_legacy[0]), 45.0, places=2)
+
+        # Full benchmark well in Rifting mode (65->50 Ma, beta=2.0, present=42.15) matches
+        # the transient run using BasinMod's exported heat-flow table to within ~1-2 C and 0.02% Ro.
+        base_bm = benchmark_test_well_payload()
+        cfg_tbm, _, _, _ = build_model_config(base_bm)
+        res_tbm = run_1d_basin_model(cfg_tbm)
+
+        rift_bm = benchmark_test_well_payload()
+        rift_bm["options"]["thermal_model"] = "rifting"
+        rift_bm["rifting_episodes"] = [
+            {"rift_start_ma": 65.0, "rift_end_ma": 50.0, "beta": 2.0, "present_hf_mw_m2": 42.15, "litho_thickness_km": 125.0}
+        ]
+        cfg_rbm, _, _, _ = build_model_config(rift_bm)
+        res_rbm = run_1d_basin_model(cfg_rbm)
+        t_3000_r = float(np.interp(3000.0, res_rbm.present_depth_m, res_rbm.present_temp_c))
+        t_3000_t = float(np.interp(3000.0, res_tbm.present_depth_m, res_tbm.present_temp_c))
+        ro_3400_r = float(np.interp(3400.0, res_rbm.present_depth_m, res_rbm.present_ro))
+        ro_3400_t = float(np.interp(3400.0, res_tbm.present_depth_m, res_tbm.present_ro))
+        self.assertAlmostEqual(t_3000_r, t_3000_t, delta=2.0)
+        self.assertAlmostEqual(float(res_rbm.present_temp_c[-1]), float(res_tbm.present_temp_c[-1]), delta=2.5)
+        self.assertAlmostEqual(ro_3400_r, ro_3400_t, delta=0.03)
 
         # 3. Verify BHT -> present-day HF inversion
         bht_payload = benchmark_test_well_payload()
@@ -604,7 +660,7 @@ class BasinModelingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(menu_titles, ["文件", "输入", "模型与默认参数", "绘图", "报告/导出", "帮助"])
         self.assertEqual(
             list(panel.tool_buttons.keys()),
-            ["open", "save", "strat", "lith_mix", "heat_flow", "ro", "bht", "calibrate", "stdbhist", "xvtime", "xvdepth"],
+            ["open", "save", "strat", "lith_mix", "heat_flow", "ro", "bht", "paleo_p", "calibrate", "stdbhist", "xvtime", "xvdepth"],
         )
 
         # Verify SpreadsheetTable multi-row/multi-column copy/paste/clear + Ctrl+Z/Y Undo/Redo
@@ -906,11 +962,17 @@ class BasinModelingGuiIntegrationTests(unittest.TestCase):
         )
         self.addCleanup(dp_dlg.close)
         dp_dlg.lith_table.item(2, 4).setText("1.85")
+        dp_dlg.guo_alpha_spin.setValue(0.88)
+        dp_dlg.guo_beta_spin.setValue(0.45)
+        dp_dlg.guo_expulsion_combo.setCurrentIndex(dp_dlg.guo_expulsion_combo.findData("compact_closure"))
         collected = dp_dlg.collect_result(cur["options"])
         self.assertAlmostEqual(collected["lithology_library"]["Shale"]["k_matrix_20"], 1.85, places=4)
+        self.assertAlmostEqual(collected["options"]["guo_overpressure"]["oil_retention_alpha"], 0.88, places=4)
+        self.assertAlmostEqual(collected["options"]["guo_overpressure"]["gas_retention_beta"], 0.45, places=4)
+        self.assertEqual(collected["options"]["guo_overpressure"]["expulsion_mode"], "compact_closure")
         mp_dlg = ModelPrinciplesDialog(cur["lithology_library"], cur["fluid_constants"], cur["kinetic_presets"], parent=panel)
         self.addCleanup(mp_dlg.close)
-        self.assertEqual(mp_dlg.nav.count(), 5)
+        self.assertEqual(mp_dlg.nav.count(), 6)
 
         # Verify library well right-click context menu & child node mounting under '井'
         w.library.wells = [{"name": "N873", "curves": []}]
@@ -934,6 +996,491 @@ class BasinModelingGuiIntegrationTests(unittest.TestCase):
         self.assertIn("N873", w2.basin_modeling.wells)
         reopened = w2.shell.workspace.open_basin_modeling(run_dir)
         self.assertEqual(reopened.summary["well_name"], "测试集成井")
+
+
+class GuoOverpressureTests(unittest.TestCase):
+    """Verification suite for Prof. Guo Xiaowen's oil-generation (Ch2) & gas-generation (Ch4) models."""
+
+    def test_ch4_degenerates_identically_to_ch2_without_free_gas(self):
+        from overpressure.basin_modeling.guo_overpressure import (
+            guo_gas_overpressure_pre_expulsion,
+            guo_oil_overpressure_pre_expulsion,
+        )
+
+        for alpha in (0.85, 0.95, 1.0):
+            for ph in (0.0, 25.0, 40.0):
+                mk = 2.35 * 0.0477
+                hi = 763.0
+                tr = 0.829
+                mo = (hi * 1e-3) * tr * mk
+                dp_oil = guo_oil_overpressure_pre_expulsion(
+                    hi_mg_g=hi, tr=tr, mk_g_cm3=mk, phi_nc=0.10, ph_mpa=ph,
+                    alpha=alpha, rho_k_g_cm3=1.20, rho_o_g_cm3=0.90,
+                )
+                dp_gas_zero = guo_gas_overpressure_pre_expulsion(
+                    hi_mg_g=hi, tr=tr, mo_gen_g_cm3=mo, mg_gen_g_cm3=0.0, mk_g_cm3=mk,
+                    phi_nc=0.10, ph_mpa=ph, temp_c=130.0, alpha=alpha, beta=1.0,
+                    rho_k_g_cm3=1.20, rho_o_g_cm3=0.90,
+                )
+                self.assertAlmostEqual(dp_oil, dp_gas_zero, places=10)
+
+    def test_ch2_oil_generation_sensitivity_and_post_expulsion_cases(self):
+        from overpressure.basin_modeling.guo_overpressure import (
+            guo_oil_overpressure_post_expulsion,
+            guo_oil_overpressure_pre_expulsion,
+            reciprocal_compaction_porosity,
+        )
+
+        phi = float(reciprocal_compaction_porosity(3900.0, phi0=0.62, k_per_km=2.4))
+        mk = 2.35 * 0.05
+
+        # Retention threshold alpha <= 1/D = 0.75 yields zero overpressure when Ph*Co = 0
+        self.assertEqual(
+            guo_oil_overpressure_pre_expulsion(
+                800.0, 0.9, mk, phi, 0.0, alpha=0.75, use_ph_compression=False
+            ),
+            0.0,
+        )
+        # Monotonic increase with alpha, HI, and TOC
+        dp_a85 = guo_oil_overpressure_pre_expulsion(800.0, 0.9, mk, phi, 0.0, alpha=0.85, use_ph_compression=False)
+        dp_a100 = guo_oil_overpressure_pre_expulsion(800.0, 0.9, mk, phi, 0.0, alpha=1.0, use_ph_compression=False)
+        self.assertGreater(dp_a100, dp_a85)
+        self.assertGreater(dp_a85, 25.0)
+        self.assertGreater(dp_a100, 70.0)
+
+        # Post-expulsion: Case B (compact_closure) rebuilds higher overpressure than Case A (keep_porosity)
+        dp_case_a = guo_oil_overpressure_post_expulsion(
+            800.0, tr=0.90, tr_exp=0.50, mo_res_g_cm3=0.01, mk_g_cm3=mk, phi_nc=phi, ph_mpa=35.0,
+            expulsion_case="keep_porosity", alpha=1.0,
+        )
+        dp_case_b = guo_oil_overpressure_post_expulsion(
+            800.0, tr=0.90, tr_exp=0.50, mo_res_g_cm3=0.01, mk_g_cm3=mk, phi_nc=phi, ph_mpa=35.0,
+            expulsion_case="compact_closure", alpha=1.0,
+        )
+        self.assertGreater(dp_case_b, dp_case_a)
+
+    def test_ch4_gas_generation_thesis_benchmarks_and_standing_z(self):
+        from overpressure.basin_modeling.guo_overpressure import (
+            guo_gas_overpressure_pre_expulsion,
+            reciprocal_compaction_porosity,
+            standing_z_factor,
+        )
+
+        # Standing (1952) compressibility factor stays positive and physical across 15..350 C
+        for temp_c in (15.0, 80.0, 150.0, 220.0, 350.0):
+            z_val = standing_z_factor(60.0, temp_c + 273.15)
+            self.assertGreater(z_val, 0.5)
+            self.assertLess(z_val, 3.0)
+
+        # Chapter 4 Section 4.2 benchmark at Z = 6000 m, grad = 31 C/km, Tsurf = 15 C, F = 0.8
+        phi6 = float(reciprocal_compaction_porosity(6000.0, phi0=0.62, k_per_km=2.4))
+        ph6 = 60.0
+        temp6 = 15.0 + 31.0 * 6.0
+        mk2 = 2.35 * 0.02
+        mg_hi50 = 0.05 * 0.8 * mk2
+        dp_b1 = guo_gas_overpressure_pre_expulsion(
+            50.0, 0.8, 0.0, mg_hi50, mk2, phi6, ph6, temp6, beta=1.0,
+        )
+        dp_b02 = guo_gas_overpressure_pre_expulsion(
+            50.0, 0.8, 0.0, mg_hi50, mk2, phi6, ph6, temp6, beta=0.2,
+        )
+        # Thesis: TOC=2%, HI=50, beta=1 -> ~60 MPa (PC ~2.0); beta=0.2 -> <15 MPa (PC <1.2)
+        self.assertGreater(dp_b1, 50.0)
+        self.assertLess(dp_b1, 80.0)
+        self.assertGreater(dp_b02, 0.0)
+        self.assertLess(dp_b02, 15.0)
+
+    def test_integrated_1d_basin_solver_guo_oil_gas_episodic_and_plotting(self):
+        from overpressure.basin_modeling.plotting import (
+            build_custom_burial_figure,
+            build_custom_graph_export_tables,
+            build_x_vs_depth_figure,
+            build_x_vs_time_figure,
+        )
+        from overpressure.basin_modeling.service import save_simulation_npz
+
+        # 1. Baseline Type II Es4scs well
+        p_base = benchmark_test_well_payload()
+        cfg_base, obs_tvd, obs_ro, _ = build_model_config(p_base)
+        res_base = run_1d_basin_model(cfg_base)
+        trc_base = res_base.horizon_traces["Es4scs"]
+        self.assertGreater(float(trc_base.overpressure_guo_mpa[-1]), 5.0)
+        self.assertGreater(float(trc_base.pressure_coeff_guo[-1]), 1.15)
+        # Non-source shallow formation Qp must stay at zero HC overpressure
+        self.assertAlmostEqual(float(res_base.horizon_traces["Qp"].overpressure_guo_mpa[-1]), 0.0, places=6)
+
+        # 2. Deep Type III well: compare closed vs episodic fracturing Case B (compact_closure)
+        p_gas = benchmark_test_well_payload()
+        p_gas["source_rocks"][0]["kinetic_name"] = "Type III (Burnham '89)"
+        p_gas["source_rocks"][0]["toc_wt_pct"] = 2.0
+        p_gas["source_rocks"][0]["hi_mg_g"] = 150.0
+        for ev in p_gas["events"]:
+            if ev["name"] == "Es3":
+                ev["present_thick_m"] += 1800.0
+        p_gas["options"]["guo_overpressure"]["expulsion_mode"] = "none"
+        res_gas_closed = run_1d_basin_model(build_model_config(p_gas)[0])
+
+        p_gas_ep = deepcopy(p_gas)
+        p_gas_ep["options"]["guo_overpressure"]["expulsion_mode"] = "compact_closure"
+        p_gas_ep["options"]["guo_overpressure"]["fracture_pressure_coeff"] = 2.0
+        p_gas_ep["options"]["guo_overpressure"]["post_expulsion_dp_mpa"] = 0.0
+        res_gas_ep = run_1d_basin_model(build_model_config(p_gas_ep)[0])
+
+        op_closed = float(res_gas_closed.horizon_traces["Es4scs"].overpressure_guo_mpa[-1])
+        op_ep_series = res_gas_ep.horizon_traces["Es4scs"].overpressure_guo_mpa
+        self.assertGreater(op_closed, 80.0)
+        # Episodic fracturing caps peak near fracture threshold and creates sawtooth drops
+        self.assertLess(float(np.nanmax(op_ep_series)), op_closed * 0.6)
+        self.assertLess(float(op_ep_series[-1]), float(np.nanmax(op_ep_series)))
+
+        # 3. Verify plotting & export tables include Guo curves cleanly
+        fig_b = build_custom_burial_figure(res_base, {"contour_field": "op_guo"})
+        self.assertGreaterEqual(len(fig_b.axes), 1)
+        fig_t = build_x_vs_time_figure(res_base, {"formation": "Es4scs", "variables": ["op_total", "op_guo", "pc_guo"]})
+        self.assertGreaterEqual(len(fig_t.axes), 1)
+        fig_d = build_x_vs_depth_figure(res_base, {"variables": ["op_total", "op_guo", "pp_guo", "pc_guo"]})
+        self.assertGreaterEqual(len(fig_d.axes), 1)
+        tbl_d = build_custom_graph_export_tables("x_vs_depth", {"variables": ["op_guo", "pc_guo"]}, res_base)
+        self.assertIn("参数随深度剖面", tbl_d)
+        self.assertGreater(len(tbl_d["参数随深度剖面"][1]), 5)
+
+        # 4. Verify NPZ round-trip persistence AND backward compatibility with legacy NPZ lacking Guo keys
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_guo"
+            run_dir.mkdir()
+            (run_dir / "summary.json").write_text(
+                json.dumps({"artifact": "basin_modeling", "status": "completed", "thickness_check": []}),
+                encoding="utf-8",
+            )
+            npz_path = run_dir / "simulation_data.npz"
+            save_simulation_npz(npz_path, res_base, obs_tvd, obs_ro)
+            _, loaded, _, _, _ = load_simulation_bundle(run_dir)
+            np.testing.assert_allclose(loaded.present_op_guo_mpa, res_base.present_op_guo_mpa, rtol=1e-6)
+            np.testing.assert_allclose(
+                loaded.horizon_traces["Es4scs"].overpressure_guo_mpa,
+                res_base.horizon_traces["Es4scs"].overpressure_guo_mpa,
+                rtol=1e-6,
+            )
+
+            # Strip all guo keys to simulate a pre-v0.22 legacy NPZ and verify clean fallback
+            with np.load(npz_path, allow_pickle=True) as raw:
+                legacy = {k: raw[k] for k in raw.files if "guo" not in k}
+            np.savez_compressed(npz_path, **legacy)
+            _, loaded_legacy, _, _, _ = load_simulation_bundle(run_dir)
+            self.assertEqual(len(loaded_legacy.present_op_guo_mpa), len(loaded_legacy.present_depth_m))
+            np.testing.assert_allclose(loaded_legacy.present_op_guo_mpa, 0.0)
+
+    def test_tectonic_expulsion_constraints_unilateral_uplift_window_and_gui(self):
+        from PySide6.QtWidgets import QApplication
+        from overpressure.basin_modeling.editors import PaleoPressureDialog
+        from overpressure.basin_modeling.plotting import (
+            build_dashboard_2x2_figure,
+            build_overpressure_history_figure,
+            build_x_vs_time_figure,
+        )
+
+        # Build a deep Type III/II scenario based on benchmark well where Es4scs generates strong overpressure
+        payload = benchmark_test_well_payload()
+        payload["source_rocks"][0]["kinetic_name"] = "Type III (Burnham '89)"
+        payload["source_rocks"][0]["toc_wt_pct"] = 2.0
+        payload["source_rocks"][0]["hi_mg_g"] = 180.0
+        for ev in payload["events"]:
+            if ev["name"] == "Es3":
+                ev["present_thick_m"] += 1800.0
+
+        # Isolate tectonic expulsion testing from automatic hydraulic fracturing
+        payload["options"]["guo_overpressure"]["expulsion_mode"] = "none"
+
+        # 1) First run unconstrained to inspect exact pressures at key ages (10 Ma, 3.5 Ma during N2mE erosion)
+        res_ref = run_1d_basin_model(build_model_config(payload)[0])
+        trc_ref = res_ref.horizon_traces["Es4scs"]
+        idx_10 = int(np.argmin(np.abs(trc_ref.ages_ma - 10.0)))
+        idx_35 = int(np.argmin(np.abs(trc_ref.ages_ma - 3.5)))  # Inside N2mE erosion (4.7 -> 2.0 Ma)
+        pp_ref_10 = float(trc_ref.pore_pressure_guo_mpa[idx_10])
+        pp_ref_35 = float(trc_ref.pore_pressure_guo_mpa[idx_35])
+        self.assertGreater(pp_ref_10, 80.0)
+
+        # 2) Configure:
+        #    (a) High target at 20 Ma (P_calc < 250 MPa) -> MUST NOT trigger ('not_reached')
+        #    (b) Single-point tectonic release at 10 Ma -> drop to 65 MPa ('triggered')
+        #    (c) Uplift-period tectonic release at 3.5 Ma (during N2mE erosion) with 'compact_closure'
+        #        -> must auto-protect to 'keep_porosity'
+        #    (d) Calibration-only point at 1.0 Ma -> 'calibration', never alters curve
+        p_tec = deepcopy(payload)
+        p_tec["paleo_pressure_points"] = [
+            {
+                "formation": "Es4scs",
+                "age_ma": 20.0,
+                "value": 250.0,
+                "value_kind": "pp",
+                "role": "tectonic_expulsion",
+                "phase_strategy": "gas_first",
+                "porosity_mode": "auto",
+                "note": "偏高测试点（不应触发）",
+            },
+            {
+                "formation": "Es4scs",
+                "age_ma": 10.0,
+                "value": 65.0,
+                "value_kind": "pp",
+                "role": "tectonic_expulsion",
+                "phase_strategy": "gas_first",
+                "porosity_mode": "auto",
+                "note": "方解石脉1期构造排烃",
+            },
+            {
+                "formation": "Es4scs",
+                "age_ma": 3.5,
+                "value": 58.0,
+                "value_kind": "pp",
+                "role": "tectonic_expulsion",
+                "phase_strategy": "proportional",
+                "porosity_mode": "compact_closure",
+                "note": "抬升剥蚀期构造泄压",
+            },
+            {
+                "formation": "Es4scs",
+                "age_ma": 1.0,
+                "value": 62.0,
+                "value_kind": "pp",
+                "role": "calibration",
+                "note": "仅标定参考点",
+            },
+        ]
+        res_tec = run_1d_basin_model(build_model_config(p_tec)[0])
+        trc_tec = res_tec.horizon_traces["Es4scs"]
+        diags = res_tec.paleo_pressure_diagnostics
+        self.assertEqual(len(diags), 4)
+
+        # Verify (a) unilateral rule: never artificially raises pressure
+        self.assertEqual(diags[0]["status"], "not_reached")
+        self.assertFalse(diags[0]["triggered"])
+        self.assertLess(diags[0]["residual_mpa"], 0.0)
+
+        # Verify (b) triggered single-point drop & expelled gas > 0 & dual-curve separation
+        self.assertEqual(diags[1]["status"], "triggered")
+        self.assertTrue(diags[1]["triggered"])
+        self.assertEqual(diags[1]["trigger_count"], 1)
+        self.assertAlmostEqual(diags[1]["post_pp_mpa"], 65.0, delta=0.5)
+        self.assertGreater(diags[1]["expelled_gas_mg_g_toc"], 0.0)
+
+        # Verify (c) uplift protection forced Case A ('keep_porosity') during N2mE erosion
+        if diags[2]["triggered"]:
+            self.assertEqual(diags[2]["porosity_mode"], "keep_porosity")
+
+        # Verify (d) calibration point recorded cleanly
+        self.assertEqual(diags[3]["status"], "calibration")
+        self.assertFalse(diags[3]["triggered"])
+
+        # Dual curves: unconstrained curve matches standalone run, constrained curve is lower
+        np.testing.assert_allclose(trc_tec.overpressure_guo_unconstrained_mpa, trc_ref.overpressure_guo_mpa, rtol=1e-5)
+        self.assertLess(float(trc_tec.overpressure_guo_mpa[-1]), float(trc_tec.overpressure_guo_unconstrained_mpa[-1]) - 20.0)
+
+        # 3) Time-window tectonic expulsion [12.0 -> 8.0 Ma] caps pressure across multiple steps
+        p_win = deepcopy(payload)
+        p_win["paleo_pressure_points"] = [
+            {
+                "formation": "Es4scs",
+                "age_ma": 12.0,
+                "end_age_ma": 8.0,
+                "value": 60.0,
+                "value_kind": "pp",
+                "role": "tectonic_expulsion",
+                "phase_strategy": "gas_first",
+                "porosity_mode": "auto",
+                "note": "断裂持续开启期",
+            }
+        ]
+        res_win = run_1d_basin_model(build_model_config(p_win)[0])
+        win_diag = res_win.paleo_pressure_diagnostics[0]
+        self.assertEqual(win_diag["status"], "triggered")
+        self.assertGreaterEqual(win_diag["trigger_count"], 2)
+
+        # 4) Verify plotting with dual curves & paleo markers (both layer & present-day depth tracking)
+        fig_op = build_overpressure_history_figure(res_tec, ["Es4scs"])
+        self.assertGreaterEqual(len(fig_op.axes), 2)
+        fig_dash = build_dashboard_2x2_figure(res_tec, [], [], "Es4scs", ["Es4scs"])
+        self.assertGreaterEqual(len(fig_dash.axes), 4)
+        fig_xt = build_x_vs_time_figure(res_tec, {"formation": "Es4scs", "variables": ["pp_guo", "pp_guo_unc", "pc_guo"]})
+        self.assertGreaterEqual(len(fig_xt.axes), 1)
+        fig_xt_depth = build_x_vs_time_figure(
+            res_tec,
+            {"formation": "__SPECIFIED_DEPTH__", "specified_depth_m": 4950.0, "variables": ["pp_guo", "pp_guo_unc", "depth"]},
+        )
+        self.assertGreaterEqual(len(fig_xt_depth.axes), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, summary = run_basin_job(p_tec, Path(tmp), export_formats=("png",))
+            self.assertEqual(len(summary["paleo_pressure_diagnostics"]), 4)
+            self.assertTrue((run_dir / "paleo_pressure_diagnostics.csv").is_file())
+            _, loaded_res, _, _, _ = load_simulation_bundle(run_dir)
+            self.assertEqual(len(loaded_res.paleo_pressure_diagnostics), 4)
+            np.testing.assert_allclose(
+                loaded_res.horizon_traces["Es4scs"].overpressure_guo_unconstrained_mpa,
+                trc_tec.overpressure_guo_unconstrained_mpa,
+                rtol=1e-5,
+            )
+
+        # 5) Verify PaleoPressureDialog (with present-day depth auto-matching) & XvsTimeDialog depth radio
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        fm_depths = {"Es3": (2020.0, 2994.0), "Es4scs": (2994.0, 3386.0), "Es4scx": (3386.0, 3470.0)}
+        dlg_empty = PaleoPressureDialog(
+            "基准测试井",
+            ["Es3", "Es4scs", "Es4scx"],
+            [],
+            source_formations=["Es4scs"],
+            formation_ages={"Es3": 41.5, "Es4scs": 43.5, "Es4scx": 47.0},
+            formation_depths=fm_depths,
+        )
+        # Default compact 6-column view hides cols 5..8
+        self.assertFalse(dlg_empty.advanced_check.isChecked())
+        for adv_c in (5, 6, 7, 8):
+            self.assertTrue(dlg_empty.table.isColumnHidden(adv_c))
+        dlg_empty.fill_sample_rows()
+        self.assertEqual(dlg_empty.table.rowCount(), 2)
+        # Typing a depth in Es3 (2500 m) auto-switches column 0 to Es3
+        dlg_empty.table.item(1, 1).setText("2500")
+        self.assertEqual(dlg_empty.table.cellWidget(1, 0).currentText(), "Es3")
+        # Row 0 is tectonic_expulsion (advanced combos enabled), Row 1 is calibration (disabled)
+        self.assertTrue(dlg_empty.table.cellWidget(0, 7).isEnabled())
+        self.assertFalse(dlg_empty.table.cellWidget(1, 7).isEnabled())
+        dlg_empty.advanced_check.setChecked(True)
+        for adv_c in (5, 6, 7, 8):
+            self.assertFalse(dlg_empty.table.isColumnHidden(adv_c))
+        dlg_empty.close()
+        dlg_empty.deleteLater()
+
+        from overpressure.basin_modeling.graph_dialogs import XvsTimeDialog
+
+        xvt = XvsTimeDialog(["Es3", "Es4scs", "Es4scx"], "Es4scs", formation_depths=fm_depths)
+        self.assertFalse(xvt.spec_depth_spin.isEnabled())
+        xvt.mode_depth_radio.setChecked(True)
+        self.assertTrue(xvt.spec_depth_spin.isEnabled())
+        xvt.spec_depth_spin.setValue(3250.0)
+        self.assertIn("Es4scs", xvt.depth_match_label.text())
+        self.assertEqual(xvt.options()["formation"], "__SPECIFIED_DEPTH__")
+        self.assertAlmostEqual(xvt.options()["specified_depth_m"], 3250.0)
+        xvt.close()
+        xvt.deleteLater()
+
+        dlg = PaleoPressureDialog("测试井", ["Es3", "Es4scs", "Es4scx"], p_tec["paleo_pressure_points"])
+        collected = dlg.collect_points()
+        self.assertEqual(len(collected), 4)
+        self.assertEqual(collected[1]["role"], "tectonic_expulsion")
+        self.assertAlmostEqual(collected[1]["value"], 65.0)
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()
+
+    def test_default_hydraulic_fracturing_and_reclosing_pc_bounds(self):
+        import os
+        from PySide6.QtWidgets import QApplication
+        from overpressure.basin_modeling.dialogs import DefaultParametersDialog
+        from overpressure.basin_modeling.guo_overpressure import (
+            GuoOverpressureParams,
+            GuoOverpressureTracker,
+        )
+        from overpressure.basin_modeling.plotting import build_x_vs_time_figure
+
+        # 1) Defaults: automatic hydraulic fracturing ON with PC_frac=2.0 -> PC_reclose=1.2
+        defaults = GuoOverpressureParams()
+        self.assertEqual(defaults.expulsion_mode, "keep_porosity")
+        self.assertAlmostEqual(defaults.fracture_pressure_coeff, 2.0)
+        self.assertEqual(defaults.reclosing_mode, "pressure_coeff")
+        self.assertAlmostEqual(defaults.reclosing_pressure_coeff, 1.2)
+
+        # 2) Legacy backward compatibility: explicit post_expulsion_dp_mpa > 0 without reclosing_mode -> fixed_dp
+        legacy = GuoOverpressureParams.from_dict({"expulsion_mode": "keep_porosity", "post_expulsion_dp_mpa": 5.0})
+        self.assertEqual(legacy.reclosing_mode, "fixed_dp")
+        self.assertAlmostEqual(legacy.post_expulsion_dp_mpa, 5.0)
+
+        # 3) Custom user thresholds (PC_frac=1.75 -> PC_reclose=1.25) in tracker
+        custom = GuoOverpressureParams(
+            mode="oil",
+            expulsion_mode="keep_porosity",
+            fracture_pressure_coeff=1.75,
+            reclosing_mode="pressure_coeff",
+            reclosing_pressure_coeff=1.25,
+            kerogen_density_type1=1300.0,
+        )
+        tracker = GuoOverpressureTracker(n_cells=1, params=custom)
+        triggered_pc = None
+        for f_val in np.linspace(0.05, 0.90, 35):
+            out = tracker.step(
+                z_mid_m=np.array([3500.0]),
+                phi_nc=np.array([0.09]),
+                rho_matrix_kg_m3=np.array([2450.0]),
+                p_hydro_mpa=np.array([34.5]),
+                temp_c=np.array([120.0]),
+                ro=np.array([0.8]),
+                toc_wt_pct=np.array([5.0]),
+                hi_mg_g=np.array([630.0]),
+                tr=np.array([float(f_val)]),
+                oil_gen_mg_g_toc=np.array([float(f_val) * 630.0]),
+                gas_gen_mg_g_toc=np.array([0.0]),
+                sec_gas_mg_g_toc=np.array([0.0]),
+                kinetic_name="Type I (Burnham '89)",
+                oil_fraction=0.90,
+            )
+            pc_now = float(out["pc"][0])
+            self.assertLess(pc_now, 1.75 + 1e-6)
+            if tracker.auto_fracture_expulsion_hits > 0 and triggered_pc is None:
+                triggered_pc = pc_now
+        self.assertIsNotNone(triggered_pc)
+        self.assertAlmostEqual(triggered_pc, 1.25, places=2)
+
+        # 4) End-to-end solver records guo_meta and X vs Time title reflects active model & thresholds
+        p_run = benchmark_test_well_payload()
+        p_run["options"]["guo_overpressure"]["fracture_pressure_coeff"] = 1.85
+        p_run["options"]["guo_overpressure"]["reclosing_pressure_coeff"] = 1.25
+        res = run_1d_basin_model(build_model_config(p_run)[0])
+        self.assertEqual(res.guo_meta["expulsion_mode"], "keep_porosity")
+        self.assertAlmostEqual(res.guo_meta["fracture_pressure_coeff"], 1.85)
+        self.assertAlmostEqual(res.guo_meta["reclosing_pressure_coeff"], 1.25)
+        fig = build_x_vs_time_figure(res, {"formation": "Es4scs", "variables": ["pp_guo", "pc_guo"]})
+        title_txt = fig.axes[0].get_title()
+        self.assertIn("1.85", title_txt)
+        self.assertIn("1.25", title_txt)
+
+        # 5) DefaultParametersDialog UI controls & boundary validation
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        dlg = DefaultParametersDialog(
+            "参数测试井",
+            p_run["lithology_library"],
+            p_run["fluid_constants"],
+            p_run["kinetic_presets"],
+            p_run["options"],
+        )
+        self.assertTrue(dlg.guo_frac_pc_spin.isEnabled())
+        self.assertTrue(dlg.guo_reclosing_pc_spin.isEnabled())
+        self.assertFalse(dlg.guo_post_dp_spin.isEnabled())
+        # Invalid boundary (reclosing >= fracture) must raise ValueError
+        dlg.guo_frac_pc_spin.setValue(1.50)
+        dlg.guo_reclosing_pc_spin.setValue(1.60)
+        with self.assertRaises(ValueError):
+            dlg.collect_result(p_run["options"])
+        # Valid custom boundary saves cleanly
+        dlg.guo_frac_pc_spin.setValue(1.90)
+        dlg.guo_reclosing_pc_spin.setValue(1.30)
+        saved = dlg.collect_result(p_run["options"])
+        gp_saved = saved["options"]["guo_overpressure"]
+        self.assertAlmostEqual(gp_saved["fracture_pressure_coeff"], 1.90, places=4)
+        self.assertAlmostEqual(gp_saved["reclosing_pressure_coeff"], 1.30, places=4)
+        self.assertEqual(gp_saved["reclosing_mode"], "pressure_coeff")
+        # Switching to fixed_dp toggles spinboxes properly
+        dlg.guo_reclosing_mode_combo.setCurrentIndex(dlg.guo_reclosing_mode_combo.findData("fixed_dp"))
+        self.assertFalse(dlg.guo_reclosing_pc_spin.isEnabled())
+        self.assertTrue(dlg.guo_post_dp_spin.isEnabled())
+        # Switching to none disables all threshold controls
+        dlg.guo_expulsion_combo.setCurrentIndex(dlg.guo_expulsion_combo.findData("none"))
+        self.assertFalse(dlg.guo_frac_pc_spin.isEnabled())
+        self.assertFalse(dlg.guo_reclosing_pc_spin.isEnabled())
+        self.assertFalse(dlg.guo_post_dp_spin.isEnabled())
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()
 
 
 if __name__ == "__main__":

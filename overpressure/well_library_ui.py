@@ -573,7 +573,7 @@ class WellLibrary:
         selected = self.checked(self.well_list) if selected is None else selected
         features = self.checked(self.feature_list) if features is None else features
         target = target or self.target.currentText() or 'Pp'
-        names = list(dict.fromkeys(c['name'] for well in self.wells for c in well['curves'] if c.get('role') != 'measurement' and c.get('axis_domain') != 'time'))
+        names = list(dict.fromkeys(c['name'] for well in self.wells for c in well['curves'] if c.get('role') not in ('measurement', 'prediction') and c.get('axis_domain') != 'time'))
         self.loading = True
         self.well_list.clear()
         self.feature_list.clear()
@@ -593,7 +593,7 @@ class WellLibrary:
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if name in features else Qt.CheckState.Unchecked)
             self.feature_list.addItem(item)
-        pressure_names = list(dict.fromkeys(c['name'] for well in self.wells for c in well['curves'] if c.get('role') not in ('measurement', 'derived') and c.get('unit') in UNITS['Pp']))
+        pressure_names = list(dict.fromkeys(c['name'] for well in self.wells for c in well['curves'] if c.get('role') not in ('measurement', 'derived', 'prediction') and c.get('unit') in UNITS['Pp']))
         self.target.addItems(pressure_names)
         self.target.setCurrentText(target)
         if target not in pressure_names:
@@ -684,7 +684,7 @@ class WellLibrary:
         self.active = True
         selected.extend(
             w['name'] for w in wells
-            if w['name'] not in old and w.get('_training_default', True) and any(c['name'] == 'Pp' and c.get('role') != 'measurement' for c in w['curves'])
+            if w['name'] not in old and w.get('_training_default', True) and any(c['name'] == 'Pp' and c.get('role') not in ('measurement', 'derived', 'prediction') for c in w['curves'])
         )
         self.refresh(selected, self.checked(self.feature_list) or list(FEATURES))
 
