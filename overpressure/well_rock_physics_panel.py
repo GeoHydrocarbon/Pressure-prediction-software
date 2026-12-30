@@ -43,6 +43,8 @@ class WellRockPhysicsPanel(QWidget):
 
     def __init__(self,owner):
         super().__init__();self.owner=owner;self.loading=False;self.saved=[];self.bindings={};self.edits={};self.pending_draft=None
+        self.setMinimumSize(0,0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
         layout=QVBoxLayout(self)
         note=QLabel('选择井与曲线 → 检查输入 → 构建基质/骨架/流体 → 正演或标定 → 对比与保存成果。参数初值仅为示例，请按工区资料核对。')
         note.setWordWrap(True);layout.addWidget(note)

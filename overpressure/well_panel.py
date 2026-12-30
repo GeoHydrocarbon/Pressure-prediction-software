@@ -19,6 +19,7 @@ class WellPredictionPanel(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop);self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Maximum)
         basic = Card();self.basic_card=basic;form = QVBoxLayout(basic);form.setAlignment(Qt.AlignmentFlag.AlignTop)
         if model_form is not None:form.addLayout(model_form)
+        self.model_target_hint=QLabel('');self.model_target_hint.setObjectName('hint');self.model_target_hint.setWordWrap(True);self.model_target_hint.hide();form.addWidget(self.model_target_hint)
         self.library_box=QWidget();library_layout=QVBoxLayout(self.library_box);library_layout.setContentsMargins(0,0,0,0)
         library_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         selection_row=QHBoxLayout();selection_row.addWidget(QLabel('待预测井'));self.selection_count=QLabel();self.selection_count.setObjectName('hint');selection_row.addStretch();selection_row.addWidget(self.selection_count);library_layout.addLayout(selection_row)
@@ -71,6 +72,41 @@ class WellPredictionPanel(QWidget):
         self.library_gap.setToolTip('0 为自动：使用 5 倍中位深度采样间隔。仅匹配同井相邻有效预测点，不外推、不跨无效区或过大间隔。')
         note=QLabel('自动值为 5 倍中位采样间隔；测点匹配不外推、不跨无效区。');note.setObjectName('hint');note.setWordWrap(True);library_layout.addWidget(note)
         self.log_files.changed.connect(lambda:self.independent.setChecked(False));self.point_files.changed.connect(lambda:self.independent.setChecked(False))
+
+    def update_model_target_info(self, bundle_dir: str = ''):
+        from .config import is_pressure_target
+        from .model_names import model_info
+        text = str(bundle_dir or '').strip()
+        is_press = True
+        hint_text = ''
+        if text:
+            resolved = self.owner.project.resolve(text) if getattr(self.owner, 'project', None) is not None else Path(text)
+            manifest = resolved / 'manifest.json'
+            if manifest.is_file():
+                try:
+                    info = model_info(resolved)
+                    t_curve = info['target_curve']
+                    t_unit = info['target_unit']
+                    is_press = info['target_is_pressure']
+                    feats = ', '.join(info['features'])
+                    u_disp = f'（{t_unit}）' if t_unit else '（无单位）'
+                    if is_press:
+                        hint_text = f'当前模型目标：{t_curve}{u_disp} ｜ 输入：{feats} ｜ 预测后自动换算压力系数并归井。'
+                    else:
+                        hint_text = f'当前模型目标：{t_curve}{u_disp} ｜ 输入：{feats} ｜ 非压力目标：不换算压力系数，预测后以「预测·{t_curve}·算法」归井。'
+                except Exception:
+                    pass
+        if not hint_text and hasattr(self.owner, 'library') and self.owner.library.active:
+            tr_target = self.owner.library.target.currentText().strip()
+            tr_unit = self.owner.library.current_target_unit()
+            if tr_target:
+                is_press = is_pressure_target(tr_target, tr_unit)
+                u_disp = f'（{tr_unit}）' if tr_unit else '（无单位）'
+                hint_text = f'尚未选择已训练模型（当前训练页所选目标：{tr_target}{u_disp}；训练完成后将自动填入此处）。'
+        self.model_target_hint.setText(hint_text)
+        self.model_target_hint.setVisible(bool(hint_text))
+        self.fluid_density.setEnabled(is_press)
+        self.library_fluid_density.setEnabled(is_press)
 
     def update_selection_count(self,*_):
         selected=sum(self.library_list.item(i).checkState()==Qt.CheckState.Checked for i in range(self.library_list.count()))

@@ -7,7 +7,7 @@ import numpy as np
 from PySide6.QtCore import QObject,QEvent,QTimer,QProcess,QProcessEnvironment,Qt,QSize
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,
     QScrollArea,QSplitter,QToolButton,QMenu,QCheckBox,QPushButton,QComboBox,QTabWidget,
-    QPlainTextEdit,QDialog,QDialogButtonBox,QMessageBox,QHeaderView)
+    QPlainTextEdit,QDialog,QDialogButtonBox,QMessageBox,QHeaderView,QSizePolicy)
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg,NavigationToolbar2QT
 
@@ -22,15 +22,16 @@ from .ui_style import WindowBoundsGuard
 class LiveResultPane(QWidget):
     def __init__(self,owner):
         super().__init__();self.result=None;self.numeric={};self.available_names=set();self.fit_dimensions=None
+        self.setMinimumSize(0,0);self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
         self.baseline=None;self.cross_style=FigureStyle(font_family='Microsoft YaHei',dpi=300)
         self.fit_timer=QTimer(self);self.fit_timer.setSingleShot(True);self.fit_timer.setInterval(40);self.fit_timer.timeout.connect(self.fit_plot)
-        layout=QVBoxLayout(self)
-        self.heading=QLabel('选择井与孔隙度，开始建模');self.heading.setWordWrap(True);self.heading.setStyleSheet('font-size: 16px; font-weight: 600;');layout.addWidget(self.heading)
+        layout=QVBoxLayout(self);layout.setContentsMargins(2,2,2,2);layout.setSpacing(4)
+        self.heading=QLabel('选择井与孔隙度，开始建模');self.heading.setWordWrap(True);self.heading.setStyleSheet('font-size: 15px; font-weight: 600;');layout.addWidget(self.heading)
         self.status=QLabel('实测速度和密度用于对比，可以稍后补充。');self.status.setWordWrap(True);layout.addWidget(self.status)
         self.statistics=QLabel('');self.statistics.setWordWrap(True);layout.addWidget(self.statistics)
-        self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
-        self.viewer=CurveViewer(owner);self.viewer.list_toggle.setChecked(False);self.tabs.addTab(self.viewer,'曲线对比')
-        self.compact_plot_controls();self.viewer.plot_box.setMinimumHeight(180);self.viewer.plot_box.installEventFilter(self)
+        self.tabs=QTabWidget();self.tabs.setMinimumSize(0,0);self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);layout.addWidget(self.tabs,1)
+        self.viewer=CurveViewer(owner);self.viewer.setMinimumSize(0,0);self.viewer.list_toggle.setChecked(False);self.tabs.addTab(self.viewer,'曲线对比')
+        self.compact_plot_controls();self.viewer.plot_box.setMinimumSize(0,60);self.viewer.plot_box.installEventFilter(self)
         cross=QWidget();box=QVBoxLayout(cross);row=QHBoxLayout();row.addWidget(QLabel('实测与模型'))
         self.cross_property=QComboBox();self.cross_property.addItems(['Vp','Vs','密度']);self.cross_property.currentIndexChanged.connect(self.draw_cross);row.addWidget(self.cross_property)
         row.addStretch();box.addLayout(row)
@@ -196,8 +197,8 @@ class LiveWorkbench(QObject):
     def build(self):
         p=self.panel
         self.legacy=QWidget(p);self.legacy.setLayout(p.layout());self.legacy.hide()
-        root=QVBoxLayout(p);root.setContentsMargins(0,0,0,0)
-        self.splitter=QSplitter(Qt.Orientation.Horizontal);root.addWidget(self.splitter,1)
+        root=QVBoxLayout(p);root.setContentsMargins(0,0,0,0);root.setSpacing(4)
+        self.splitter=QSplitter(Qt.Orientation.Horizontal);self.splitter.setMinimumSize(0,0);self.splitter.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);root.addWidget(self.splitter,1)
         editor=QWidget();body=QVBoxLayout(editor);body.setContentsMargins(6,6,6,6)
         row=QHBoxLayout();title=QLabel('建模设置');title.setStyleSheet('font-size: 16px; font-weight: 600;');row.addWidget(title);row.addStretch()
         menu=QMenu(p)
@@ -228,9 +229,9 @@ class LiveWorkbench(QObject):
         self._quality_page.setParent(self.legacy)
         for index,key,title in [(1,'matrix','基质组成'),(2,'model','骨架与流体'),(3,'calibration','敏感性与标定')]:
             page=p.tabs.widget(index).takeWidget();self.add_section(body,key,title,page,False)
-        body.addStretch();scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(editor);scroll.setMinimumWidth(380);self.editor=editor
+        body.addStretch();scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(editor);scroll.setMinimumSize(260,0);scroll.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);self.editor=editor
         self.splitter.addWidget(scroll)
-        right=QWidget();layout=QVBoxLayout(right);layout.setContentsMargins(4,4,4,4)
+        right=QWidget();right.setMinimumSize(0,0);right.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);layout=QVBoxLayout(right);layout.setContentsMargins(4,4,4,4);layout.setSpacing(4)
         row=FlowLayout();self.enabled=QCheckBox('自动更新');self.enabled.setChecked(True);self.enabled.toggled.connect(self.auto_changed);row.addWidget(self.enabled)
         refresh=QPushButton('刷新预览');refresh.clicked.connect(lambda:self.changed(force=True));row.addWidget(refresh)
         self.result=LiveResultPane(p.owner)
@@ -240,8 +241,7 @@ class LiveWorkbench(QObject):
         row.addWidget(self.lock_baseline_btn)
         reset=QPushButton('恢复默认图');reset.clicked.connect(self._reset_plot_and_baseline);row.addWidget(reset);row.addWidget(QLabel('预览 ≤240 点 · 不自动保存'));layout.addLayout(row)
         layout.addWidget(self.result,1);self.splitter.addWidget(right);self.splitter.setStretchFactor(1,1);self.splitter.setSizes([440,850])
-        row=QHBoxLayout();p.run.setText('计算并保存成果');row.addWidget(p.run);p.run.show();row.addStretch();root.addLayout(row)
-        root.addWidget(p.message);p.message.show();p.message.setMaximumHeight(45)
+        row=QHBoxLayout();p.run.setText('计算并保存成果');row.addWidget(p.run);p.run.show();p.message.show();p.message.setMaximumHeight(32);row.addWidget(p.message,1);root.addLayout(row)
         self.mapping_rows();p.cal_mode.currentIndexChanged.connect(self.run_title)
 
     def _toggle_baseline(self, checked):
@@ -310,11 +310,11 @@ class LiveWorkbench(QObject):
         return False
 
     def reflow(self):
-        orientation=Qt.Orientation.Vertical if self.panel.width()<1050 else Qt.Orientation.Horizontal
+        orientation=Qt.Orientation.Vertical if self.panel.width()<820 else Qt.Orientation.Horizontal
         self.result.heading.setVisible(orientation==Qt.Orientation.Horizontal)
         if self.splitter.orientation()!=orientation:
             self.splitter.setOrientation(orientation)
-            self.splitter.setSizes([260,440] if orientation==Qt.Orientation.Vertical else [440,850])
+            self.splitter.setSizes([240,360] if orientation==Qt.Orientation.Vertical else [420,760])
 
     def auto_changed(self,enabled):
         if enabled:self.changed()

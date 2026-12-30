@@ -203,7 +203,20 @@ class WorkspaceViews:
                     dialog.setMinimumSize(940, 140)
                     dialog.setMaximumHeight(168)
                 else:
-                    dialog.resize(1400 if index == 8 else 1080 if index == 1 else 850, 850 if index == 8 else 720 if index == 1 else 760)
+                    dialog.setWindowFlags(
+                        dialog.windowFlags()
+                        | Qt.WindowType.WindowMinimizeButtonHint
+                        | Qt.WindowType.WindowMaximizeButtonHint
+                    )
+                    dialog.setMinimumSize(480, 360)
+                    target_w = 1220 if index == 8 else 1080 if index == 1 else 900 if index == 5 else 850
+                    target_h = 700 if index == 8 else 700 if index == 1 else 760 if index == 5 else 720
+                    scr = WindowBoundsGuard._safe_screen_for_window(self.owner)
+                    if scr is not None:
+                        avail = scr.availableGeometry()
+                        target_w = min(target_w, max(480, int(avail.width() * 0.92)))
+                        target_h = min(target_h, max(360, int(avail.height() * 0.88)))
+                    dialog.resize(target_w, target_h)
                 layout = QVBoxLayout(dialog)
                 if index == 9:
                     layout.setContentsMargins(0, 0, 0, 0)
@@ -221,6 +234,17 @@ class WorkspaceViews:
                         footer = QHBoxLayout()
                         footer.setProperty('preserveMargins', True)
                         for btn in (self.owner.training_data_check, self.owner.training_smoke_button, self.owner.training_button):
+                            if btn.parentWidget() and btn.parentWidget().layout():
+                                btn.parentWidget().layout().removeWidget(btn)
+                            footer.addWidget(btn)
+                        footer.addStretch()
+                        footer.addWidget(close)
+                        layout.addLayout(footer)
+                    elif index == 5 and hasattr(self.owner, 'seismic_full_button'):
+                        # Pin 3D seismic prediction actions in a fixed bottom footer alongside Close.
+                        footer = QHBoxLayout()
+                        footer.setProperty('preserveMargins', True)
+                        for btn in (self.owner.seismic_range_button, self.owner.seismic_full_button):
                             if btn.parentWidget() and btn.parentWidget().layout():
                                 btn.parentWidget().layout().removeWidget(btn)
                             footer.addWidget(btn)

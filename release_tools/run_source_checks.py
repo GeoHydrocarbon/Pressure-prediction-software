@@ -16,12 +16,12 @@ def main():
         # Shiboken/Matplotlib can reuse stale native wrappers after many such
         # windows in one process. Run each contract once in a fresh process;
         # assertions and failures remain unchanged (no retries or skips).
-        if file.name=='test_gui_contracts.py':
+        if file.name in ('test_gui_contracts.py','test_basin_modeling.py'):
             tree=ast.parse(file.read_text(encoding='utf-8'))
             commands=[[f'tests.{file.stem}.{cls.name}.{method.name}','-v']
                 for cls in tree.body if isinstance(cls,ast.ClassDef)
                 for method in cls.body if isinstance(method,ast.FunctionDef) and method.name.startswith('test_')]
-            if not commands:raise RuntimeError('No GUI contract cases discovered')
+            if not commands:raise RuntimeError('No isolated cases discovered in '+file.name)
         for command in commands:
             try:
                 result=subprocess.run([sys.executable,'-m','unittest',*command],cwd=root,env=env,timeout=300)

@@ -26,25 +26,31 @@ def metrics(target, prediction):
     return result
 
 
-def paired_points(frame):
+def paired_points(frame, *, non_negative=None):
     """Use exactly the same reference pairs for a scatter and its metrics."""
     if not {"Pp", "Pp_pred"} <= set(frame.columns):
         return frame.iloc[:0].copy()
+    if non_negative is None:
+        non_negative = bool(frame.attrs.get("target_is_pressure", True))
     frame = frame.copy()
     for key in ("Pp", "Pp_pred"):
         frame[key] = pd.to_numeric(frame[key], errors="coerce")
-    valid = np.isfinite(frame.Pp) & np.isfinite(frame.Pp_pred) & (frame.Pp >= 0)
+    valid = np.isfinite(frame.Pp) & np.isfinite(frame.Pp_pred)
+    if non_negative:
+        valid &= (frame.Pp >= 0)
     if "supervised_valid" in frame:
         valid &= frame.supervised_valid.astype(str).str.lower().isin(["true", "1"])
     return frame.loc[valid].copy()
 
 
-def evaluation_table(frame):
-    pairs = paired_points(frame)
+def evaluation_table(frame, *, non_negative=None):
+    if non_negative is None:
+        non_negative = bool(frame.attrs.get("target_is_pressure", True))
+    pairs = paired_points(frame, non_negative=non_negative)
     rows = [{"scope": "overall", "well": "全部井（按点汇总）", **metrics(pairs.Pp, pairs.Pp_pred)}] if {"Pp", "Pp_pred"} <= set(frame.columns) else []
     if "well" in frame:
         for well, group in frame.groupby("well", sort=False, dropna=False):
-            pairs = paired_points(group)
+            pairs = paired_points(group, non_negative=non_negative)
             value = metrics(pairs.Pp, pairs.Pp_pred) if {"Pp", "Pp_pred"} <= set(pairs.columns) else metrics([], [])
             rows.append({"scope": "well", "well": str(well), **value})
     return pd.DataFrame(rows, columns=["scope", "well", "count", "rmse", "mae", "mape", "r2", "bias", "mape_count", "mape_excluded_zero_count"])

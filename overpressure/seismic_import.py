@@ -2,8 +2,8 @@
 import json
 from pathlib import Path
 from PySide6.QtCore import QProcess,QProcessEnvironment
-from PySide6.QtWidgets import (QDialog,QVBoxLayout,QFormLayout,QLabel,QLineEdit,QComboBox,
-    QSpinBox,QPushButton,QDialogButtonBox,QPlainTextEdit,QScrollArea,QWidget)
+from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QLineEdit,QComboBox,
+    QSpinBox,QPushButton,QDialogButtonBox,QPlainTextEdit,QScrollArea,QWidget,QFileDialog)
 from .runtime import worker_command,user_data_root
 from .ui_style import WindowBoundsGuard
 
@@ -12,15 +12,27 @@ LEGACY=dict(inline=21,crossline=1,x=73,y=77,coordinate_scalar=71,coordinate_unit
 
 
 class SeismicImportDialog(QDialog):
-    def __init__(self,parent,path,initial):
+    def __init__(self,parent,path=None,initial=None,*,start_dir='',existing_volumes=None):
         super().__init__(parent)
-        self.setWindowTitle('SEG-Y 导入 · 道头设置与预检');self.resize(690,740)
-        self.path=Path(path).resolve();self.process=None;self.checked=None;self.checked_config=None;self.closing=False;self.preview_complete=False
+        self.setWindowTitle('SEG-Y 导入 · 道头设置与预检');self.resize(720,760)
+        initial=dict(initial or {})
+        self._default_initial=dict(initial)
+        self._start_dir=str(start_dir or '')
+        self._existing_volumes=list(existing_volumes or [])
+        self.path=Path(path).resolve() if path else None
+        self.process=None;self.checked=None;self.checked_config=None;self.closing=False;self.preview_complete=False
         layout=QVBoxLayout(self);body=QWidget();form=QFormLayout(body)
-        file_label=QLabel(str(self.path));file_label.setWordWrap(True);form.addRow('文件',file_label)
-        hint=QLabel('道头位置使用从 1 开始的字节编号，不是实际线号。先设置位置并预检，通过后才能导入。\n预检仅读取道头和采样信息，不读取地震幅值体。')
+        file_row=QHBoxLayout();file_row.setContentsMargins(0,0,0,0)
+        self.file_edit=QLineEdit(str(self.path) if self.path else '')
+        self.file_edit.setReadOnly(True)
+        self.file_edit.setPlaceholderText('请点击右侧“浏览…”选择 SEG-Y 地震体文件（.sgy / .segy）')
+        self.browse_button=QPushButton('浏览…')
+        self.browse_button.clicked.connect(self._browse_file)
+        file_row.addWidget(self.file_edit,1);file_row.addWidget(self.browse_button)
+        form.addRow('SEG-Y 文件',file_row)
+        hint=QLabel('道头位置使用从 1 开始的字节编号，不是实际线号。先选择文件并核对道头位置预检，通过后才能导入。\n预检仅读取道头和采样信息，不读取地震幅值体。')
         hint.setWordWrap(True);form.addRow(hint)
-        self.label=QLineEdit(initial.get('label',self.path.stem));self.unit=QLineEdit(initial.get('unit','Amplitude'))
+        self.label=QLineEdit(initial.get('label',self.path.stem if self.path else ''));self.unit=QLineEdit(initial.get('unit','Amplitude'))
         form.addRow('数据名称',self.label);form.addRow('源单位（物理属性预测将用于换算）',self.unit)
         self.convention=QComboBox();self.convention.addItems(['twt','owt']);self.convention.setCurrentText(initial.get('time_convention','twt'))
         form.addRow('时间类型（双程 / 单程）',self.convention)
@@ -48,31 +60,71 @@ class SeismicImportDialog(QDialog):
         self.preview_button.clicked.connect(self.preview);self.presets.currentIndexChanged.connect(self.use_preset)
         self.convention.currentIndexChanged.connect(self.invalidate)
         self.screen_guard=WindowBoundsGuard(self)
-        self.summary.setPlainText('尚未预检。请先选择道头预设或填写起始字节及时间类型，再点击“读取道头并预检”。')
+        if self.path is None:
+            self.preview_button.setEnabled(False)
+            self.summary.setPlainText('尚未选择文件。请先点击上方“浏览…”选择 SEG-Y 文件，再核对道头并预检。')
+        else:
+            self.summary.setPlainText('尚未预检。请先选择道头预设或填写起始字节及时间类型，再点击“读取道头并预检”。')
+
+    def _browse_file(self):
+        start=str(self.path.parent) if self.path else self._start_dir
+        chosen,_=QFileDialog.getOpenFileName(self,'选择 SEG-Y 地震体文件',start,'SEG-Y (*.sgy *.segy);;所有文件 (*)')
+        if chosen:
+            self.load_file(chosen,auto_preview=True)
+
+    def load_file(self,path,*,auto_preview=False):
+        proc,self.process=self.process,None
+        if proc is not None:
+            if proc.state()!=QProcess.ProcessState.NotRunning:proc.kill();proc.waitForFinished(1000)
+            proc.deleteLater()
+        self.set_busy(False)
+        self.path=Path(path).resolve()
+        self._start_dir=str(self.path.parent)
+        self.file_edit.setText(str(self.path))
+        matched=next((item for item in self._existing_volumes if str(Path(item.get('path','')).resolve())==str(self.path)),None) if self._existing_volumes else None
+        if matched:
+            self.label.setText(matched.get('label',self.path.stem))
+            self.unit.setText(matched.get('unit','Amplitude'))
+            self.convention.blockSignals(True);self.convention.setCurrentText(matched.get('time_convention','twt'));self.convention.blockSignals(False)
+            for key,val in (matched.get('headers') or {}).items():
+                if key in self.headers:
+                    self.headers[key].blockSignals(True);self.headers[key].setValue(int(val));self.headers[key].blockSignals(False)
+        else:
+            self.label.setText(self.path.stem)
+        self.preview_button.setEnabled(True)
+        self.invalidate()
+        self.summary.setPlainText('已选择文件。点击“读取道头并预检”检查道头与采样网格。')
+        if auto_preview:
+            self.preview()
 
     def config(self):
-        return dict(path=str(self.path),headers={key:edit.value() for key,edit in self.headers.items()},
+        return dict(path=str(self.path) if self.path else '',headers={key:edit.value() for key,edit in self.headers.items()},
                     time_convention=self.convention.currentText())
 
     def values(self):
-        value=dict(self.config(),label=self.label.text().strip() or self.path.stem,unit=self.unit.text().strip() or 'Amplitude')
+        stem=self.path.stem if self.path else ''
+        value=dict(self.config(),label=self.label.text().strip() or stem,unit=self.unit.text().strip() or 'Amplitude')
         if self.checked is not None:value['preflight']=dict(self.checked,headers=value['headers'],time_convention=value['time_convention'])
         return value
 
     def invalidate(self,*_):
         self.checked=None;self.checked_config=None;self.preview_complete=False;self.ok_button.setEnabled(False)
-        self.summary.setPlainText('道头或时间类型已改变，请重新预检。')
+        if self.path is None:
+            self.summary.setPlainText('尚未选择文件。请先点击上方“浏览…”选择 SEG-Y 文件。')
+        else:
+            self.summary.setPlainText('道头或时间类型已改变，请重新预检。')
 
     def use_preset(self,*_):
         for key,value in self.presets.currentData().items():self.headers[key].setValue(value)
         self.invalidate()
 
     def set_busy(self,on):
-        self.preview_button.setEnabled(not on);self.presets.setEnabled(not on);self.convention.setEnabled(not on)
+        self.browse_button.setEnabled(not on)
+        self.preview_button.setEnabled((not on) and (self.path is not None));self.presets.setEnabled(not on);self.convention.setEnabled(not on)
         for edit in self.headers.values():edit.setEnabled(not on)
 
     def preview(self):
-        if self.process is not None or self.closing:return
+        if self.path is None or self.process is not None or self.closing:return
         self.invalidate();self.summary.setPlainText('正在读取道头及采样信息……')
         config=self.config();proc=QProcess(self);self.process=proc;self.set_busy(True)
         env=QProcessEnvironment.systemEnvironment();env.insert('PYTHONIOENCODING','utf-8');proc.setProcessEnvironment(env)
@@ -115,7 +167,7 @@ class SeismicImportDialog(QDialog):
             proc.deleteLater()
 
     def accept(self):
-        if self.checked is None or self.checked_config!=self.config():return
+        if self.path is None or self.checked is None or self.checked_config!=self.config():return
         try:
             stat=self.path.stat()
             if self.checked['stamp']!=dict(size=stat.st_size,mtime_ns=stat.st_mtime_ns):

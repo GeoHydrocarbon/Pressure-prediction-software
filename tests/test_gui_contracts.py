@@ -252,8 +252,8 @@ class GuiContractTests(unittest.TestCase):
             shell.rename_model(paths[0])
         self.assertEqual(w.bundle_path.text(),paths[0]);self.assertEqual(w.seismic_bundle.text(),paths[1])
         for choice in (w.well_model_choice,w.seismic_model_choice):
-            self.assertEqual(choice.itemText(choice.findData(paths[0])),'沙三段 RF [RF]')
-        self.assertTrue(any(label=='沙三段 RF [RF]' for label,_ in shell.entries()['模型']))
+            self.assertEqual(choice.itemText(choice.findData(paths[0])),'沙三段 RF [RF · Pp (MPa)]')
+        self.assertTrue(any(label=='沙三段 RF [RF · Pp (MPa)]' for label,_ in shell.entries()['模型']))
         self.assertEqual((Path(paths[0])/'manifest.json').read_bytes(),original)
         w.project=load_project(w.project.path);w.settings=deepcopy(w.project.settings);w.populate()
         self.assertEqual(shell.model_aliases[paths[0]],'沙三段 RF')

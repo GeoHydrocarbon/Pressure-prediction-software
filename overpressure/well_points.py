@@ -5,7 +5,7 @@ import pandas as pd
 
 
 MATCH_REASONS = {"matched_exact": "同深度预测点", "matched_interpolated": "相邻有效点线性插值",
-    "invalid_measurement": "井名、深度或实测压力无效", "well_not_found": "测井数据中没有该井",
+    "invalid_measurement": "井名、深度或实测值无效", "well_not_found": "测井数据中没有该井",
     "outside_range": "超出该井预测深度范围", "gap": "相邻点无效或超过允许间隔",
     "ambiguous_depth": "相同深度存在不同预测值", "invalid_curve_point": "对应深度预测无效"}
 
@@ -30,7 +30,7 @@ def gap_limit(depth, maximum=0):
     return float(5 * np.median(positive)) if len(positive) else 0.0
 
 
-def match_pressure_points(curve, points, max_gap_m=0):
+def match_pressure_points(curve, points, max_gap_m=0, *, non_negative=True):
     if not np.isfinite(max_gap_m) or max_gap_m < 0: raise ValueError("最大匹配间隔必须为非负米数；0 表示自动")
     result = points.copy().reset_index(drop=True)
     result["Pp_pred"] = np.nan; result["match_status"] = "invalid_measurement"
@@ -55,7 +55,7 @@ def match_pressure_points(curve, points, max_gap_m=0):
     right_depth = np.full(count, np.nan); limits = np.full(count, np.nan)
     status = np.full(count, "invalid_measurement", dtype=object)
     valid = (result.well.notna() & result.well.astype(str).str.strip().ne("") &
-             np.isfinite(result.Depth) & (result.Depth >= 0) & np.isfinite(result.Pp) & (result.Pp >= 0))
+             np.isfinite(result.Depth) & (result.Depth >= 0) & np.isfinite(result.Pp) & ((result.Pp >= 0) if non_negative else True))
     for well, group in result.loc[valid].groupby("well", sort=False):
         indices = group.index.to_numpy(); depths = group.Depth.to_numpy(dtype=float)
         if str(well) not in prepared: status[indices] = "well_not_found"; continue

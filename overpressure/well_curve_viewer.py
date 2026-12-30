@@ -66,21 +66,26 @@ class CurveReader(QThread):
         except Exception as exc:self.failed.emit(str(exc))
 
 
+DEFAULT_FORMATION_WEIGHT = 0.25
+
+
 class TrackCanvas(FigureCanvasQTAgg):
-    def __init__(self,figure):super().__init__(figure);self.dividers=lambda:[]
+    def __init__(self,figure):super().__init__(figure);self.dividers=lambda:[];self.active_divider=-1
     def paintEvent(self,event):
         super().paintEvent(event)
-        painter=QPainter(self);painter.setPen(QPen(QColor('#b6c6d3'),1,Qt.PenStyle.DotLine))
-        for x,top,bottom in self.dividers():
+        painter=QPainter(self)
+        for idx,(x,top,bottom) in enumerate(self.dividers()):
+            active=(idx==self.active_divider)
+            painter.setPen(QPen(QColor('#2563eb' if active else '#94a3b8'),1.6 if active else 1.0,Qt.PenStyle.SolidLine if active else Qt.PenStyle.DotLine))
             painter.drawLine(QPointF(x,top),QPointF(x,bottom));middle=(top+bottom)/2
-            painter.drawLine(QPointF(x-2,middle-5),QPointF(x-2,middle+5));painter.drawLine(QPointF(x+2,middle-5),QPointF(x+2,middle+5))
+            painter.drawLine(QPointF(x-2,middle-6),QPointF(x-2,middle+6));painter.drawLine(QPointF(x+2,middle-6),QPointF(x+2,middle+6))
         painter.end()
 
 
 class CurveViewer(QWidget):
     def __init__(self,owner):
         super().__init__();self.owner=owner;self.worker=None;self.generation=0;self.pending=None;self.closing=False
-        self.datasets=[];self.weights=[];self.axes=[];self.base_axes=[];self.formation_axis=None;self.track_ids=[];self.axis_label='Depth (m)'
+        self.datasets=[];self.weights=[];self.formation_weight=DEFAULT_FORMATION_WEIGHT;self.axes=[];self.base_axes=[];self.formation_axis=None;self.track_ids=[];self.axis_label='Depth (m)'
         self.curve_styles={};self.assignments={};self.populating=False;self.track_drag=None;self._override_formations=None
         self.legend_settings={};self.legends={};self.picked_legend=None;self.legend_release_cid=None
         self.plot_style=FigureStyle(font_family='Microsoft YaHei',font_size=10.0,axis_label_size=10.0,tick_size=9.5,legend_size=9.0,title_size=11.0)
@@ -206,15 +211,32 @@ class CurveViewer(QWidget):
         if not self.datasets:return
         from .curve_settings import CurveSettingsDialog
         from .ui_style import cleanup_dialog
-        dialog=CurveSettingsDialog(self,self.setting_rows())
+        track_widths={i+1:round(float(w),2) for i,w in enumerate(self.weights)}
+        dialog=CurveSettingsDialog(
+            self,
+            self.setting_rows(),
+            track_widths=track_widths,
+            formation_width=round(float(self.formation_weight),2),
+            show_formation_width=(self.formation_axis is not None),
+        )
         try:
-            if dialog.exec()==QDialog.DialogCode.Accepted:self.apply_plot_settings(dialog.values())
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                self.apply_plot_settings(
+                    dialog.values(),
+                    track_widths=dialog.track_widths(),
+                    formation_width=dialog.formation_width() if self.formation_axis is not None else None,
+                )
         finally:
             cleanup_dialog(dialog)
-    def apply_plot_settings(self,rows):
+    def apply_plot_settings(self,rows,track_widths=None,formation_width=None):
         order=sorted({int(row['track']) for row in rows})
         self.assignments={row['name']:order.index(int(row['track']))+1 for row in rows}
         self.curve_styles={row['name']:{key:value for key,value in row.items() if key not in ('name','track')} for row in rows}
+        if formation_width is not None:
+            self.formation_weight=float(np.clip(float(formation_width),0.08,2.00))
+        if track_widths is not None:
+            self.track_ids=list(range(1,len(order)+1))
+            self.weights=[float(np.clip(float(track_widths.get(orig_t,1.0)),0.15,5.00)) for orig_t in order]
         self.mode.blockSignals(True);self.mode.setCurrentIndex(2);self.mode.blockSignals(False)
         self.populate_tracks();self.draw_tracks();self.plot_box.restore(self.default_ratio())
     def legend_key(self,datasets):return tuple(sorted(self.identity(data) for data in datasets))
@@ -309,7 +331,7 @@ class CurveViewer(QWidget):
         self.track_ids=ids
         formations=self.active_well_formations() if (self.show_formations_cb.isChecked() and self.axis_label=='Depth (m)') else []
         if formations:
-            ratios=[0.42,*self.weights]
+            ratios=[float(self.formation_weight),*self.weights]
             all_axes=self.canvas.figure.subplots(1,len(tracks)+1,sharey=True,squeeze=False,gridspec_kw=dict(width_ratios=ratios))[0]
             self.formation_axis=all_axes[0]
             bases=all_axes[1:]
@@ -428,11 +450,23 @@ class CurveViewer(QWidget):
         self.datasets=[d for d in self.datasets if d['name'] not in names]
         self.populate_tracks();self.draw_tracks()
     def restore_layout(self):
+        self.formation_weight=DEFAULT_FORMATION_WEIGHT
         self.weights=[1.]*len(self.groups());self.draw_tracks();self.plot_box.restore(self.default_ratio())
+    def _column_axes(self):
+        return ([self.formation_axis] if self.formation_axis is not None else [])+list(self.base_axes)
+    def _column_weights(self):
+        return ([float(self.formation_weight)] if self.formation_axis is not None else [])+[float(w) for w in self.weights]
+    def _set_column_weights(self,values):
+        if self.formation_axis is not None:
+            self.formation_weight=float(values[0])
+            self.weights=[float(w) for w in values[1:]]
+        else:
+            self.weights=[float(w) for w in values]
     def dividers(self):
-        if len(self.base_axes)<2:return []
+        cols=self._column_axes()
+        if len(cols)<2:return []
         dpr=self.canvas.device_pixel_ratio;result=[]
-        for a,b in zip(self.base_axes[:-1],self.base_axes[1:]):
+        for a,b in zip(cols[:-1],cols[1:]):
             x=(a.bbox.x1+b.bbox.x0)/2/dpr;top=self.canvas.height()-min(a.bbox.y1,b.bbox.y1)/dpr;bottom=self.canvas.height()-max(a.bbox.y0,b.bbox.y0)/dpr;result.append((x,top,bottom))
         return result
     def event_position(self,event):
@@ -442,25 +476,54 @@ class CurveViewer(QWidget):
         if event.button!=1 or self.toolbar.mode or self.picked_legend is not None:return
         pos=self.event_position(event)
         if pos is None:return
+        cols=self._column_axes()
         for i,(x,top,bottom) in enumerate(self.dividers()):
             if abs(pos[0]-x)<=7 and top<=pos[1]<=bottom:
-                pixels=(self.base_axes[i].bbox.width+self.base_axes[i+1].bbox.width)/self.canvas.device_pixel_ratio
-                self.track_drag=(i,pos[0],list(self.weights),max(1,pixels));return
+                pixels=(cols[i].bbox.width+cols[i+1].bbox.width)/self.canvas.device_pixel_ratio
+                self.track_drag=(i,pos[0],self._column_weights(),max(1,pixels),self.formation_axis is not None)
+                self.canvas.active_divider=i
+                self.canvas.update()
+                return
     def move_divider(self,event):
         if self.toolbar.mode:return
         pos=self.event_position(event)
         if pos is None:return
         if self.track_drag:
-            i,x,weights,pixels=self.track_drag;total=weights[i]+weights[i+1];left=np.clip(weights[i]+(pos[0]-x)/pixels*total,.15*total,.85*total)
-            self.weights=list(weights);self.weights[i]=float(left);self.weights[i+1]=float(total-left)
-            ratios=[0.42,*self.weights] if self.formation_axis is not None else self.weights
-            self.base_axes[0].get_subplotspec().get_gridspec().set_width_ratios(ratios);self.canvas.setCursor(Qt.CursorShape.SplitHCursor);self.canvas.draw_idle();return
-        hit=any(abs(pos[0]-x)<=7 and top<=pos[1]<=bottom for x,top,bottom in self.dividers())
-        self.canvas.setCursor(Qt.CursorShape.SplitHCursor if hit else Qt.CursorShape.ArrowCursor)
-    def release_divider(self,event):self.track_drag=None;self.canvas.unsetCursor()
+            i,x,col_weights,pixels,has_fm=self.track_drag
+            total=col_weights[i]+col_weights[i+1]
+            min_left=0.08 if (has_fm and i==0) else max(0.15,0.12*total)
+            min_right=max(0.15,0.12*total)
+            low_bound=min(min_left,total*0.5)
+            high_bound=max(total-min_right,low_bound)
+            if has_fm and i==0:
+                high_bound=min(high_bound,2.00)
+            left=float(np.clip(col_weights[i]+(pos[0]-x)/pixels*total,low_bound,high_bound))
+            right=float(total-left)
+            updated=list(col_weights);updated[i]=left;updated[i+1]=right
+            self._set_column_weights(updated)
+            self._column_axes()[0].get_subplotspec().get_gridspec().set_width_ratios(updated)
+            self.canvas.setCursor(Qt.CursorShape.SplitHCursor);self.canvas.draw_idle();return
+        hit_idx=next((idx for idx,(x,top,bottom) in enumerate(self.dividers()) if abs(pos[0]-x)<=7 and top<=pos[1]<=bottom),-1)
+        if hit_idx!=self.canvas.active_divider:
+            self.canvas.active_divider=hit_idx
+            self.canvas.update()
+        self.canvas.setCursor(Qt.CursorShape.SplitHCursor if hit_idx>=0 else Qt.CursorShape.ArrowCursor)
+    def release_divider(self,event):
+        if self.track_drag:
+            self.track_drag=None
+            self.formation_weight=round(float(self.formation_weight),2)
+            self.weights=[round(float(w),2) for w in self.weights]
+            cols=self._column_axes()
+            if cols:
+                cols[0].get_subplotspec().get_gridspec().set_width_ratios(self._column_weights())
+                self.canvas.draw_idle()
+        if self.canvas.active_divider!=-1:
+            self.canvas.active_divider=-1
+            self.canvas.update()
+        self.canvas.unsetCursor()
     def stop(self):
         self.closing=True;self.generation+=1;self.pending=None
         if self.worker is not None:self.worker.requestInterruption();self.worker.wait();self.worker=None
     def reset(self):
-        self.generation+=1;self.pending=None;self.datasets=[];self.weights=[];self.legend_settings={};self.populate_tracks();self.draw_tracks()
+        self.generation+=1;self.pending=None;self.datasets=[];self.weights=[];self.formation_weight=DEFAULT_FORMATION_WEIGHT;self.legend_settings={};self.populate_tracks();self.draw_tracks()
         if self.worker is not None:self.worker.requestInterruption()

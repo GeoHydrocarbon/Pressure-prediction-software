@@ -110,6 +110,7 @@ class ChartPanel(QWidget):
         self.history, self.folds, self.pressures = history, folds, pressures
         self.reference_points = pd.read_csv(path / "reference_points.csv", encoding="utf-8-sig") if (path / "reference_points.csv").is_file() else None
         self.point_settings = {}; self.well_roles = {}
+        self.target_curve = "Pp"; self.target_unit = "MPa"; self.target_is_pressure = True
         self.source_file = pressure_file; self.directory.setText(str(path))
         if self.reference_points is not None: self.source_file = path / "reference_points.csv"
         self.well.blockSignals(True); self.well.clear(); self.well.addItem("全部井（汇总）", None)
@@ -124,13 +125,24 @@ class ChartPanel(QWidget):
             self.source_label = "Internal validation"; info = "内部验证集：用于早停及选参，不能当作独立盲井精度。"
         elif pressure_file and pressure_file.name == "oof_predictions.csv":
             self.source_label = "Development wells · leave-one-well-out"; info = "开发井留一井验证结果，不含最终盲井。"
+        from .config import is_pressure_target
         for filename in ("manifest.json", "summary.json", "metrics.json"):
             if not (path / filename).is_file(): continue
             meta = json.loads((path / filename).read_text(encoding="utf-8"))
+            if meta.get("target_curve"):
+                self.target_curve = str(meta["target_curve"])
+            if "target_unit" in meta and meta["target_unit"] is not None:
+                self.target_unit = str(meta["target_unit"])
+            elif meta.get("target_curve") and meta.get("target_curve") != "Pp":
+                self.target_unit = str(((meta.get("project") or {}).get("data", {}).get("feature_units") or {}).get(self.target_curve, ""))
+            if "target_is_pressure" in meta:
+                self.target_is_pressure = bool(meta["target_is_pressure"])
+            else:
+                self.target_is_pressure = is_pressure_target(self.target_curve, self.target_unit)
             if meta.get("workflow") == "sparse_well_validation":
                 self.point_settings = meta.get("settings", {}); self.well_roles = meta.get("well_roles", {})
-                self.source_label = "Measured pressure points · matched depths"
-                info = f"实测点 {meta['measurement_rows']}，已匹配 {meta['matched_rows']}，未匹配 {meta['unmatched_rows']}；评价性质见逐井表。测点很少时指标仅作有限参考；没有有效实测点时只预测。"
+                self.source_label = "Measured pressure points · matched depths" if self.target_is_pressure else f"Reference {self.target_curve} · matched depths"
+                info = f"参考点 {meta['measurement_rows']}，已匹配 {meta['matched_rows']}，未匹配 {meta['unmatched_rows']}；评价性质见逐井表。测点很少时指标仅作有限参考；没有有效参考点时只预测。"
             if filename == "manifest.json" and pressure_file and pressure_file.name == "validation_predictions.csv":
                 strategy = meta.get("split_strategy", {})
                 if strategy.get("method") == "random_points":
@@ -142,7 +154,8 @@ class ChartPanel(QWidget):
                 info = "软件流程试算：曲线与误差仅用于检查链路，不代表模型精度。"; self.source_label += " · SMOKE TEST"
             elif meta.get("purpose") == "final_refit": info = "进阶最终重训：当前仅显示训练误差，未重新产生内部验证点。"
             if meta.get("status", "completed") != "completed": info += " 此任务尚未完成，仅供诊断。"
-        self.context.setText(info + " 压力单位 MPa；散点与指标使用完全相同的有效配对点。")
+        unit_desc = f"目标 {self.target_curve}（{self.target_unit or '无单位'}）" if not self.target_is_pressure else f"压力单位 {self.target_unit or 'MPa'}"
+        self.context.setText(info + f" {unit_desc}；散点与指标使用完全相同的有效配对点。")
         self.mode.blockSignals(True); self.mode.setCurrentIndex(2 if not folds.empty else 0 if not history.empty else 1); self.mode.blockSignals(False)
         self.redraw()
 
@@ -165,7 +178,7 @@ class ChartPanel(QWidget):
     def current_metrics(self):
         frame = self.evaluation_frame(); well = self.selected_well()
         if well is not None and "well" in frame: frame = frame.loc[frame.well.astype(str) == str(well)]
-        result = evaluation_table(frame)
+        result = evaluation_table(frame, non_negative=getattr(self, "target_is_pressure", True))
         if self.reference_points is not None:
             known = set(result.loc[result.scope == "well", "well"])
             from .evaluation import metrics
@@ -178,8 +191,10 @@ class ChartPanel(QWidget):
 
     def populate_table(self):
         result = self.current_metrics()
-        fields = [("well", "井 / 汇总"), ("count", "有效点数"), ("rmse", "RMSE (MPa)"), ("mae", "MAE (MPa)"),
-                  ("mape", "MAPE (%)"), ("r2", "R²"), ("bias", "Bias (MPa)"),
+        u = getattr(self, "target_unit", "MPa")
+        u_sfx = f" ({u})" if u else ""
+        fields = [("well", "井 / 汇总"), ("count", "有效点数"), ("rmse", f"RMSE{u_sfx}"), ("mae", f"MAE{u_sfx}"),
+                  ("mape", "MAPE (%)"), ("r2", "R²"), ("bias", f"Bias{u_sfx}"),
                   ("mape_count", "MAPE 点数"), ("mape_excluded_zero_count", "MAPE 排除\n零值数")]
         if "evaluation_role" in result: fields.insert(1, ("evaluation_role", "评价性质"))
         self.table.setSortingEnabled(False); self.table.clear(); self.table.setRowCount(len(result)); self.table.setColumnCount(len(fields))
@@ -199,8 +214,13 @@ class ChartPanel(QWidget):
         frame = self.reference_points
         if frame is None: frame = pd.DataFrame()
         if self.selected_well() is not None and "well" in frame: frame = frame.loc[frame.well.astype(str) == str(self.selected_well())]
-        fields = [("well", "井"), ("source_row", "原表行号"), ("Depth", "测点深度 (m)"), ("Pp", "实测压力 (MPa)"),
-                  ("Pp_pred", "对应预测 (MPa)"), ("error_MPa", "预测 - 实测 (MPa)"), ("match_reason", "匹配状态 / 原因")]
+        t_name = getattr(self, "target_curve", "Pp")
+        is_p = getattr(self, "target_is_pressure", True)
+        u = getattr(self, "target_unit", "MPa")
+        u_sfx = f" ({u})" if u else ""
+        ref_lbl = f"实测压力{u_sfx}" if is_p else f"参考 {t_name}{u_sfx}"
+        fields = [("well", "井"), ("source_row", "原表行号"), ("Depth", "测点深度 (m)"), ("Pp", ref_lbl),
+                  ("Pp_pred", f"对应预测{u_sfx}"), ("error_MPa", f"预测 - 实测{u_sfx}"), ("match_reason", "匹配状态 / 原因")]
         self.table.setSortingEnabled(False); self.table.clear(); self.table.setRowCount(len(frame)); self.table.setColumnCount(len(fields))
         self.table.setHorizontalHeaderLabels([label for _, label in fields])
         for i, (_, row) in enumerate(frame.iterrows()):
@@ -221,13 +241,17 @@ class ChartPanel(QWidget):
         if is_table:
             self.populate_matches() if mode == 5 else self.populate_table()
             return
-        if mode == 0 and not self.history.empty: figure = training_figure(self.history, self.style)
+        t_curve = getattr(self, "target_curve", "Pp")
+        t_unit = getattr(self, "target_unit", "MPa")
+        is_p = getattr(self, "target_is_pressure", True)
+        chart_target = "Pressure" if is_p else t_curve
+        if mode == 0 and not self.history.empty: figure = training_figure(self.history, self.style, target_unit=t_unit)
         elif mode == 1 and not self.pressures.empty and self.selected_well() is not None and (self.pressures.well.astype(str) == str(self.selected_well())).any():
-            figure = pressure_figure(self.pressures, self.selected_well(), self.style, observations=self.reference_points, max_gap_m=self.point_settings.get("max_gap_m", 0), source_label=ROLE_ENGLISH.get(self.well_roles.get(str(self.selected_well()))))
-        elif mode == 2 and not self.folds.empty: figure = folds_figure(self.folds, self.style)
+            figure = pressure_figure(self.pressures, self.selected_well(), self.style, observations=self.reference_points, max_gap_m=self.point_settings.get("max_gap_m", 0), source_label=ROLE_ENGLISH.get(self.well_roles.get(str(self.selected_well()))), target_name=chart_target, target_unit=t_unit, non_negative=is_p)
+        elif mode == 2 and not self.folds.empty: figure = folds_figure(self.folds, self.style, target_unit=t_unit)
         elif mode == 3 and not self.pressures.empty:
             label = self.source_label + (" · " + ROLE_ENGLISH.get(self.well_roles.get(str(self.selected_well())), "") if self.selected_well() is not None and self.well_roles else "")
-            figure = scatter_figure(self.evaluation_frame(), self.selected_well(), self.style, label)
+            figure = scatter_figure(self.evaluation_frame(), self.selected_well(), self.style, label, target_name=chart_target, target_unit=t_unit, non_negative=is_p)
         else:
             figure = Figure(figsize=(8, 5), layout="constrained")
             figure.subplots().text(.5, .5, "No data for this view", ha="center", va="center", transform=figure.axes[0].transAxes)

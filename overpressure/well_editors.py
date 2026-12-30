@@ -215,24 +215,39 @@ class FormationImportDialog(QDialog):
     def __init__(
         self,
         parent: QWidget | None,
-        path: str | Path,
+        path: str | Path | None = None,
         *,
         forced_well: str = "",
         existing_wells: list[str] | None = None,
+        start_dir: str = "",
     ):
         super().__init__(parent)
-        self.path = str(Path(path).resolve())
+        self.path = str(Path(path).resolve()) if path else ""
+        self._start_dir = str(start_dir or "")
         self.forced_well = str(forced_well or "").strip()
         self._existing_wells = list(dict.fromkeys([*(existing_wells or []), *([self.forced_well] if self.forced_well else [])]))
-        self._excel_mode = is_excel_file(self.path)
+        self._excel_mode = bool(self.path) and is_excel_file(self.path)
         self._refreshing = False
         self._preview_df = pd.DataFrame()
 
-        self.setWindowTitle(f"导入地层分层 — {Path(self.path).name}")
-        self.resize(900, 720)
+        self.setWindowTitle(f"导入地层分层 — {Path(self.path).name}" if self.path else "导入地层分层 (Tops)")
+        self.resize(920, 740)
 
         root = QVBoxLayout(self)
         root.setSpacing(6)
+
+        file_row = QHBoxLayout()
+        file_row.setContentsMargins(0, 0, 0, 0)
+        file_row.addWidget(QLabel("分层文件:"))
+        self.file_edit = QLineEdit(self.path)
+        self.file_edit.setReadOnly(True)
+        self.file_edit.setPlaceholderText("请点击右侧“浏览…”选择地层分层文件（Excel / CSV / TXT）")
+        self.browse_btn = QPushButton("浏览…")
+        self.browse_btn.clicked.connect(self._browse_file)
+        file_row.addWidget(self.file_edit, 1)
+        file_row.addWidget(self.browse_btn)
+        root.addLayout(file_row)
+
         tip = QLabel(
             "支持导入单井或多井地层分层表（Excel / CSV / TXT）。只需具备“地层名称 + 顶深”即可导入；"
             "若无底深列，自动按厚度或下一层顶深衔接计算。"
@@ -343,7 +358,8 @@ class FormationImportDialog(QDialog):
         root.addWidget(self.status_lbl)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认导入地层")
+        self.ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_btn.setText("确认导入地层")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
@@ -358,8 +374,32 @@ class FormationImportDialog(QDialog):
         self.data_row.valueChanged.connect(self._refresh)
 
         self._update_target_controls()
-        self._refresh()
+        if self.path:
+            self._refresh()
+        else:
+            self.ok_btn.setEnabled(False)
+            self.status_lbl.setText("请先点击上方“浏览…”选择地层分层文件（Excel / CSV / TXT）。")
         self.screen_guard = WindowBoundsGuard(self)
+
+    def _browse_file(self) -> None:
+        start = str(Path(self.path).parent) if self.path else self._start_dir
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择地层分层文件", start, FORMATION_FILE_FILTER)
+        if chosen:
+            self.load_file(chosen)
+
+    def load_file(self, path: str | Path) -> None:
+        self.path = str(Path(path).resolve())
+        self._start_dir = str(Path(self.path).parent)
+        self.file_edit.setText(self.path)
+        self._excel_mode = is_excel_file(self.path)
+        self.setWindowTitle(f"导入地层分层 — {Path(self.path).name}")
+        self.sheet_combo.blockSignals(True)
+        self.sheet_combo.clear()
+        self.sheet_combo.setEnabled(self._excel_mode)
+        self.sheet_combo.blockSignals(False)
+        self.delimiter.setEnabled(not self._excel_mode)
+        self.encoding.setEnabled(not self._excel_mode)
+        self._refresh()
 
     def _update_target_controls(self, *_):
         use_target = self.target_mode.currentData() == "target"
@@ -386,6 +426,10 @@ class FormationImportDialog(QDialog):
 
     def _refresh(self, *_):
         if self._refreshing:
+            return
+        if not self.path:
+            self.ok_btn.setEnabled(False)
+            self.status_lbl.setText("请先点击上方“浏览…”选择地层分层文件（Excel / CSV / TXT）。")
             return
         self._refreshing = True
         try:
@@ -452,13 +496,17 @@ class FormationImportDialog(QDialog):
                 combo.blockSignals(False)
 
             self.status_lbl.setText(f"预览成功：识别到 {len(headers)} 列、预览 {len(df)} 行。")
+            self.ok_btn.setEnabled(True)
             self._update_target_controls()
         except Exception as exc:
+            self.ok_btn.setEnabled(False)
             self.status_lbl.setText(f"预览提示：{exc}")
         finally:
             self._refreshing = False
 
     def extract_formations_by_well(self) -> dict[str, list[dict[str, Any]]]:
+        if not self.path:
+            raise ValueError("请先点击上方“浏览…”选择地层分层文件。")
         well_col = self.well_col.currentText().strip()
         name_col = self.name_col.currentText().strip()
         top_col = self.top_col.currentText().strip()
@@ -764,13 +812,10 @@ class WellInfoEditorDialog(QDialog):
         self._load_formations_into_table(fms)
 
     def _import_formations_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "导入地层分层表", "", FORMATION_FILE_FILTER)
-        if not path:
-            return
         dlg = None
         try:
             wname = self.name_edit.text().strip() or self._orig_name
-            dlg = FormationImportDialog(self, path, forced_well=wname, existing_wells=[wname])
+            dlg = FormationImportDialog(self, None, forced_well=wname, existing_wells=[wname])
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 imported = getattr(dlg, "result_formations", {})
                 rows = imported.get(wname) or next(iter(imported.values()), [])

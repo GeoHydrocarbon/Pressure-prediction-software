@@ -24,12 +24,13 @@ class DocumentTabs(QTabWidget):
 
 class ParameterColumns(QWidget):
     """Two parameter groups share a row on wide screens and stack on small ones."""
-    def __init__(self,first,second):
-        super().__init__();self.row=QHBoxLayout(self);self.row.setContentsMargins(0,0,0,0)
-        self.row.addWidget(first,1,Qt.AlignmentFlag.AlignTop);self.row.addWidget(second,1,Qt.AlignmentFlag.AlignTop)
+    def __init__(self,first,second,first_stretch=1,second_stretch=1):
+        super().__init__();self.row=QHBoxLayout(self);self.row.setContentsMargins(0,0,0,0);self.row.setSpacing(10)
+        first.setMinimumWidth(0);second.setMinimumWidth(0)
+        self.row.addWidget(first,first_stretch,Qt.AlignmentFlag.AlignTop);self.row.addWidget(second,second_stretch,Qt.AlignmentFlag.AlignTop)
         self.setMinimumWidth(0)
     def resizeEvent(self,event):
-        self.row.setDirection(QBoxLayout.Direction.LeftToRight if self.width()>=850 else QBoxLayout.Direction.TopToBottom)
+        self.row.setDirection(QBoxLayout.Direction.LeftToRight if self.width()>=720 else QBoxLayout.Direction.TopToBottom)
         super().resizeEvent(event)
 
 
@@ -105,14 +106,14 @@ class WorkstationShell:
         self.parameters.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
         self.parameter_dock.setWidget(self.parameters)
         self.install_plot_parameters()
-        # Two-column training layout: Left = wells & feature selection, Right = algorithm & physics.
+        # Balanced two-column training layout:
+        # Top row: Left = wells/features/target card; Right = algorithm hyperparameters card (matched heights).
+        # Full-width below: collapsible Eaton physics card (1 row collapsed, 2-row 4-col grid expanded) + optional refit.
         left_card=window.library.training_card
         alg_card,phys_card=window.training_algorithm_card,window.training_physics_card
         training_layout=left_card.parentWidget().layout();position=training_layout.indexOf(left_card)
-        training_layout.removeWidget(left_card);training_layout.removeWidget(alg_card);training_layout.removeWidget(phys_card)
-        right_col=QWidget();right_box=QVBoxLayout(right_col);right_box.setProperty('preserveMargins',True);right_box.setContentsMargins(0,0,0,0);right_box.setSpacing(8)
-        right_box.addWidget(alg_card);right_box.addWidget(phys_card);right_box.addStretch()
-        training_layout.insertWidget(position,ParameterColumns(left_card,right_col))
+        training_layout.removeWidget(left_card);training_layout.removeWidget(alg_card)
+        training_layout.insertWidget(position,ParameterColumns(left_card,alg_card,first_stretch=11,second_stretch=9))
         self.task_dock=self.dock('任务与日志','taskLog',Qt.DockWidgetArea.BottomDockWidgetArea)
         task=QWidget();layout=QVBoxLayout(task);layout.setProperty('preserveMargins',True);layout.setContentsMargins(8,4,8,4);layout.setSpacing(4)
         row=QHBoxLayout();window.progress=QProgressBar();window.progress.setRange(0,100);window.progress.setValue(0)
@@ -202,11 +203,9 @@ class WorkstationShell:
         self.time_depth_dialog.show();self.time_depth_dialog.raise_();self.time_depth_dialog.activateWindow()
 
     def load_time_depth(self):
-        path,_=QFileDialog.getOpenFileName(self.w,'加载时深关系表',str(self.w.project.path.parent),'时深关系表 (*.xlsx *.csv)')
-        if not path:return
         self.capture_time_depth()
-        self.w.td_file.setText(str(Path(path).resolve()));self.open_time_depth('table')
-        self.w.status.setText('已选择时深表；请核对单位和单/双程时间，并保存检查。')
+        self.open_time_depth('table')
+        self.w.status.setText('请在时深关系界面中选择时深表文件，核对单位和单/双程时间后保存检查。')
         self.signature=None;self.refresh_tree()
 
     def remember_time_depth(self,config):
@@ -287,6 +286,7 @@ class WorkstationShell:
         project.addSeparator();self.action(project,'退出',w.close,'Alt+F4')
         imports=data.addMenu('导入数据')
         self.action(imports,'新建井（仅需井名）…',self.create_new_well,guard=True)
+        self.action(imports,'批量建井 / 导入井头信息（文件或粘贴）…',self.batch_import_well_headers,guard=True)
         imports.addSeparator()
         self.action(imports,'地震体 SEG-Y（显示 / 拉剖面）…',self.import_seismic,guard=True)
         self.action(imports,'井与测井曲线…',w.library.import_files,guard=True)
@@ -578,12 +578,27 @@ class WorkstationShell:
         for name,edit,unit in [('密度',w.den_path,w.den_unit.currentText()),('波阻抗',w.ip_path,w.ip_unit.currentText())]:
             if confirmed and edit.text().strip():sources.append(dict(label=name+' · '+Path(edit.text().strip()).name,path=str(w.project.resolve(edit.text().strip())),unit=unit,positive_only=True))
         sources.extend(dict(item,path=str(w.project.resolve(item['path']))) for item in self.extra_volumes)
+        def _seismic_result_label_unit(res_path):
+            t_label, t_unit = '预测压力', 'MPa'
+            try:
+                meta_file = w.project.resolve(res_path) / 'result.json'
+                if meta_file.is_file():
+                    rmeta = json.loads(meta_file.read_text(encoding='utf-8'))
+                    tc = str(rmeta.get('target_curve') or 'Pp')
+                    tu = str(rmeta.get('target_unit') if rmeta.get('target_unit') is not None else rmeta.get('pressure_unit', 'MPa'))
+                    if rmeta.get('target_is_pressure') is False or (tc != 'Pp' and tu not in ('MPa', 'kPa', 'psi')):
+                        t_label, t_unit = f'预测{tc}', (tu or '无量纲')
+            except Exception:
+                pass
+            return t_label, t_unit
         for result in self.results:
             if result['artifact'] in ('seismic_volume','seismic_trial'):
-                sources.append(dict(path=result['path'],label='预测压力 · '+Path(result['path']).name,unit='MPa'))
+                t_lbl, t_u = _seismic_result_label_unit(result['path'])
+                sources.append(dict(path=result['path'],label=f'{t_lbl} · '+Path(result['path']).name,unit=t_u))
         if w.pressure_result.text().strip():
             path=str(w.project.resolve(w.pressure_result.text().strip()))
-            sources.append(dict(path=path,label='预测压力 · '+Path(path).name,unit='MPa'))
+            t_lbl, t_u = _seismic_result_label_unit(path)
+            sources.append(dict(path=path,label=f'{t_lbl} · '+Path(path).name,unit=t_u))
         unique={}
         assets=[]
         for asset in w.catalog.assets:
@@ -654,28 +669,28 @@ class WorkstationShell:
         if index>=0:choice.setCurrentIndex(index);self.w.use_project_seismic_input(kind);self.show_page('seismic_prediction')
 
     def import_seismic(self):
-        paths,_=QFileDialog.getOpenFileNames(self.w,'导入地震体用于底图与剖面',str(self.w.project.path.parent),'SEG-Y (*.sgy *.segy);;所有文件 (*)')
-        if not paths:return
         from .seismic_import import SeismicImportDialog
         from .ui_style import cleanup_dialog
-        imported=[]
-        for path in paths:
-            target=str(Path(path).resolve())
-            existing=next((item for item in self.extra_volumes if str(self.w.project.resolve(item['path']))==target),None)
-            initial=dict(headers={key:edit.value() for key,edit in self.w.header_edits.items()},time_convention=self.w.seismic_convention.currentText())
-            if existing:initial.update(existing)
-            dialog=SeismicImportDialog(self.w,target,initial)
-            try:
-                if dialog.exec()!=QDialog.DialogCode.Accepted:break
-                vals=dialog.values()
-            finally:
-                cleanup_dialog(dialog)
-            if existing is not None:existing.update(vals)
-            else:self.extra_volumes.append(vals)
-            imported.append(target)
-        if not imported:return
+        initial=dict(headers={key:edit.value() for key,edit in self.w.header_edits.items()},time_convention=self.w.seismic_convention.currentText())
+        resolved_existing=[dict(item,path=str(self.w.project.resolve(item['path']))) for item in self.extra_volumes]
+        dialog=SeismicImportDialog(
+            self.w,
+            None,
+            initial,
+            start_dir=str(self.w.project.path.parent),
+            existing_volumes=resolved_existing,
+        )
+        try:
+            if dialog.exec()!=QDialog.DialogCode.Accepted:return
+            vals=dialog.values()
+        finally:
+            cleanup_dialog(dialog)
+        target=str(Path(vals['path']).resolve())
+        existing=next((item for item in self.extra_volumes if str(self.w.project.resolve(item['path']))==target),None)
+        if existing is not None:existing.update(vals)
+        else:self.extra_volumes.append(vals)
         self.signature=None;self.refresh_tree();self.workspace.show_map()
-        self.open_map_source(imported[-1])
+        self.open_map_source(target)
         self.persist_workspace()
 
     def open_map_source(self,path):
@@ -1003,19 +1018,27 @@ class WorkstationShell:
                 overlay=menu.addAction(f'叠加所选曲线（{len(curves)} 条）',lambda records=curves:self.plot_curve_objects(records,overlay=True))
                 overlay.setEnabled(len({entry['well'] for entry in curves})==1)
                 overlay.setToolTip('同井曲线叠加在一个图框；相同单位共用横轴，不同单位使用独立横轴。')
+                sel_wells_c=list(dict.fromkeys(entry['well'] for entry in curves))
+                sel_names_c=list(dict.fromkeys(entry['curve'] for entry in curves if entry.get('curve')!='Depth'))
+                if sel_names_c:
+                    menu.addAction(f'导出所选曲线（{len(sel_names_c)} 条）…',lambda ws=sel_wells_c,cs=sel_names_c:self.export_well_curves(preselect_wells=ws,preselect_curves=cs))
                 menu.addSeparator()
             else:
                 menu.addAction('绘制该曲线',lambda rec=dict(record):self.open_record(rec))
+                if record.get('curve')!='Depth':
+                    menu.addAction('导出该曲线…',lambda wname=well,cname=record['curve']:self.export_well_curves(preselect_wells=[wname],preselect_curves=[cname]))
                 menu.addSeparator()
         if record.get('group')=='井' or well:
             if record.get('group')=='井':
                 menu.addAction('新建井（仅需井名）…',self.create_new_well)
+                menu.addAction('批量建井 / 导入井头信息（文件或粘贴）…',self.batch_import_well_headers)
                 menu.addSeparator()
             if well:
                 menu.addAction('编辑井信息与手动录入…',lambda wname=well:self.edit_well_info(wname,initial_tab=0))
                 menu.addAction('编辑 / 录入地层分层…',lambda wname=well:self.edit_well_info(wname,initial_tab=2))
                 menu.addSeparator()
             menu.addAction('导入测井曲线…' if well else '批量导入井与测井曲线…',lambda wname=well:self.w.library.import_files(well=wname))
+            menu.addAction('导出该井测井曲线…' if well else '批量导出井测井曲线…',lambda wname=well:self.export_well_curves(preselect_wells=[wname] if wname else None))
             menu.addAction('导入地层分层 (Tops)…' if well else '批量导入地层分层 (Tops)…',lambda wname=well:self.import_well_formations(well=wname))
             menu.addAction('导入实测压力点…',lambda wname=well:self.w.library.import_files(well=wname,measured=True))
             menu.addAction('导入井口坐标…',lambda wname=well:self.w.library.import_spatial('coordinates',wname))
@@ -1095,7 +1118,9 @@ class WorkstationShell:
     def model_label(self,path):
         from .model_names import model_info
         key=str(self.w.project.resolve(path));info=model_info(key)
-        return f"{self.model_aliases.get(key,info['name'])} [{info['algorithm']}]"+('（试算）' if info['smoke'] else '')
+        t_curve=info.get('target_curve','Pp');t_unit=info.get('target_unit','')
+        t_tag=f"{t_curve} ({t_unit})" if t_unit else t_curve
+        return f"{self.model_aliases.get(key,info['name'])} [{info['algorithm']} · {t_tag}]"+('（试算）' if info['smoke'] else '')
 
     def refresh_model_choices(self,*_):
         paths=self.model_paths()
@@ -1108,6 +1133,10 @@ class WorkstationShell:
                     choice.addItem(label,path);choice.setItemData(choice.count()-1,path,Qt.ItemDataRole.ToolTipRole)
                 choice.blockSignals(False)
             choice.blockSignals(True);choice.setCurrentIndex(max(0,choice.findData(current)));choice.blockSignals(False)
+        if hasattr(self.w,'well_prediction'):
+            self.w.well_prediction.update_model_target_info(self.w.bundle_path.text())
+        if hasattr(self.w,'update_seismic_model_hint'):
+            self.w.update_seismic_model_hint()
 
     def select_model(self,path,page):
         edit=self.w.bundle_path if resolve_page(page)==PAGE_INDEX['well_prediction'] else self.w.seismic_bundle
@@ -1128,6 +1157,26 @@ class WorkstationShell:
         except OSError as exc:
             self.model_aliases=previous;QMessageBox.warning(self.w,'名称未保存',str(exc));return
         self.signature=None;self.refresh_tree();self.w.status.setText('模型已重命名：'+name)
+
+    def export_well_curves(self,preselect_wells=None,preselect_curves=None):
+        if not self.w.library.wells:
+            QMessageBox.information(self.w,'暂无可导出的井','请先导入井与测井曲线后再执行批量导出。')
+            return
+        from .well_export_dialog import WellCurveExportDialog
+        from .ui_style import cleanup_dialog
+        dlg=WellCurveExportDialog(
+            self.w.project,
+            self.w.library.wells,
+            parent=self.w,
+            preselect_wells=preselect_wells,
+            preselect_curves=preselect_curves,
+        )
+        try:
+            if dlg.exec()==QDialog.DialogCode.Accepted and dlg.last_result:
+                res=dlg.last_result
+                self.w.status.setText(f"已导出 {len(res['exported_wells'])} 口井、{len(res['files'])} 个文件（共 {res['total_rows']} 行）。")
+        finally:
+            cleanup_dialog(dlg)
 
     def open_traditional_for_well(self,well):
         self.show_page('traditional')
@@ -1436,6 +1485,51 @@ class WorkstationShell:
         except Exception as exc:
             QMessageBox.warning(self.w, '无法新建井', str(exc))
 
+    def batch_import_well_headers(self):
+        from .config import FEATURES
+        from .well_header_import import WellHeaderImportDialog
+        from .well_library import merge_wells
+        from .ui_style import cleanup_dialog
+        dlg = WellHeaderImportDialog(self.w, self.w.library.well_names())
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            records = dlg.imported_wells()
+        finally:
+            cleanup_dialog(dlg)
+        if not records:
+            return
+        try:
+            existing_names = set(self.w.library.well_names())
+            incoming = []
+            last_xy_well = None
+            for rec in records:
+                wname = rec['name']
+                wh = dict(rec.get('wellhead') or {})
+                entry = {'name': wname, 'curves': [], '_training_default': False}
+                if wh:
+                    entry['wellhead'] = wh
+                if rec.get('notes'):
+                    entry['notes'] = rec['notes']
+                incoming.append(entry)
+                if wh.get('x') is not None and wh.get('y') is not None:
+                    last_xy_well = (wname, wh)
+            prev_wells = self.w.library.checked(self.w.library.well_list)
+            prev_features = self.w.library.checked(self.w.library.feature_list) or list(FEATURES)
+            self.w.library.wells = merge_wells(self.w.library.wells, incoming)
+            self.w.library.active = True
+            self.w.library.refresh(prev_wells, prev_features)
+            if last_xy_well is not None:
+                self._sync_manual_wellhead_asset(last_xy_well[0], last_xy_well[1])
+            self.persist_workspace()
+            self.signature = None
+            self.refresh_tree()
+            new_cnt = sum(1 for r in records if r['name'] not in existing_names)
+            upd_cnt = len(records) - new_cnt
+            self.w.status.setText(f"批量井头导入完成：新建 {new_cnt} 口井、更新 {upd_cnt} 口井。")
+        except Exception as exc:
+            QMessageBox.warning(self.w, '批量建井失败', str(exc))
+
     def _sync_manual_wellhead_asset(self, well_name: str, wellhead: dict):
         import csv
         from .spatial_table import DEFAULT_IMPORT
@@ -1580,19 +1674,17 @@ class WorkstationShell:
         self.w.status.setText(f'已保存井 {new_name} 的信息与地层分层（{len(res["formations"])} 层）。')
 
     def import_well_formations(self, well: str = '', file_path: str | Path | None = None):
-        from .well_editors import FORMATION_FILE_FILTER, FormationImportDialog
+        from .well_editors import FormationImportDialog
         from .well_library import merge_wells
-        path = str(file_path) if file_path else QFileDialog.getOpenFileName(
-            self.w,
-            f'为井 {well} 导入地层分层' if well else '导入地层分层 (Tops)',
-            str(self.w.project.path.parent),
-            FORMATION_FILE_FILTER,
-        )[0]
-        if not path:
-            return
         dialog = None
         try:
-            dialog = FormationImportDialog(self.w, path, forced_well=well, existing_wells=self.w.library.well_names())
+            dialog = FormationImportDialog(
+                self.w,
+                file_path,
+                forced_well=well,
+                existing_wells=self.w.library.well_names(),
+                start_dir=str(self.w.project.path.parent),
+            )
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             grouped = getattr(dialog, 'result_formations', {})

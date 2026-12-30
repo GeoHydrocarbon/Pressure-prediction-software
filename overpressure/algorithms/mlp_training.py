@@ -58,10 +58,14 @@ def train(project: Project, *, smoke=False, cancel_file=None, _prepared=None, _r
         loaders[role] = DataLoader(TensorDataset(torch.from_numpy(scaled), torch.from_numpy(frame.Pp.to_numpy(dtype=np.float32, copy=True)), torch.from_numpy(raw)), batch_size=batch, shuffle=role == "train")
     run = project.resolve(cfg["output_dir"]) / "models" / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ("_smoke" if smoke else "_mlp"))
     run.mkdir(parents=True, exist_ok=False)
+    from ..config import is_pressure_target, resolve_target_unit
+    target_curve = str(cfg["data"].get("target_curve", "Pp") or "Pp").strip()
+    target_unit = resolve_target_unit(cfg)
+    target_is_pressure = is_pressure_target(target_curve, target_unit)
     manifest = {"schema_version": 1, "software_version": __version__, "status": "running", "algorithm": "mlp",
-                "display_name": f"MLP · {datetime.now():%Y-%m-%d %H:%M:%S.%f}",
+                "display_name": f"MLP · {target_curve} · {datetime.now():%Y-%m-%d %H:%M:%S.%f}" if not target_is_pressure else f"MLP · {datetime.now():%Y-%m-%d %H:%M:%S.%f}",
                 "purpose": "smoke_test" if smoke else "final_refit" if _refit_selection else "training", "created_at": datetime.now().astimezone().isoformat(),
-                "features": list(features), "feature_units":feature_units(cfg,features), "target_curve":cfg["data"].get("target_curve","Pp"), "architecture": cfg["algorithm"], "project": cfg,
+                "features": list(features), "feature_units":feature_units(cfg,features), "target_curve":target_curve, "target_unit": target_unit, "target_is_pressure": target_is_pressure, "architecture": cfg["algorithm"], "project": cfg,
                 "source_sha256": prepared.audit.report["source_sha256"],
                 "split": {role: {"wells": list(frame.well.unique()), "rows": len(frame)} for role, frame in splits.items()},
                 "blind_wells_excluded": cfg["data"]["blind_wells"], "selection_metric": "internal_validation_data_mse",
@@ -126,12 +130,13 @@ def train(project: Project, *, smoke=False, cancel_file=None, _prepared=None, _r
             pred = bundle.predict(validation[list(features)].to_numpy())
             manifest["internal_validation_metrics"] = metrics(validation.Pp, pred)
             predictions = validation.copy(); predictions["Pp_pred"] = pred
+            predictions.attrs["target_is_pressure"] = target_is_pressure
             predictions.to_csv(run / "validation_predictions.csv", index=False, encoding="utf-8-sig")
-            evaluation_table(predictions).to_csv(run / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
+            evaluation_table(predictions, non_negative=target_is_pressure).to_csv(run / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
         from ..charts import training_figure, scatter_figure, save_figure
-        save_figure(training_figure(pd.DataFrame(history)), run / "training_curve.png")
+        save_figure(training_figure(pd.DataFrame(history), target_unit=target_unit), run / "training_curve.png")
         if "validation" in splits:
-            save_figure(scatter_figure(predictions, source_label="Internal validation" + (" · SMOKE TEST" if smoke else "")), run / "prediction_vs_reference.png")
+            save_figure(scatter_figure(predictions, source_label="Internal validation" + (" · SMOKE TEST" if smoke else ""), target_name="Pressure" if target_is_pressure else target_curve, target_unit=target_unit, non_negative=target_is_pressure), run / "prediction_vs_reference.png")
             save_json(run / "evaluation_notes.json", {"dataset": "internal_validation", "mape_definition": MAPE_RULE, "aggregation": "pooled valid points, not independent blind wells"})
         save_json(run / "manifest.json", manifest)
         if _refit_selection:

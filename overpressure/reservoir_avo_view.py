@@ -103,6 +103,8 @@ class ReservoirAvoWorkbench(QWidget):
 
     def __init__(self, owner=None, result: dict[str, Any] | None = None, result_path: Path | None = None, standalone: bool = False, live_provider=None):
         super().__init__()
+        self.setMinimumSize(0, 0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.owner = owner
         self.standalone = standalone
         self.live_provider = live_provider
@@ -276,7 +278,7 @@ class ReservoirAvoWorkbench(QWidget):
         self.fluid_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.fluid_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.fluid_table.verticalHeader().setDefaultSectionSize(24)
-        self.fluid_table.setMinimumHeight(135)
+        self.fluid_table.setMinimumHeight(80)
         self.fluid_table.setMaximumHeight(175)
         splitter.addWidget(self.fluid_table)
         splitter.setStretchFactor(0, 4)
@@ -401,7 +403,7 @@ class ReservoirAvoWorkbench(QWidget):
         self.avo_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.avo_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.avo_table.verticalHeader().setDefaultSectionSize(24)
-        self.avo_table.setMinimumHeight(135)
+        self.avo_table.setMinimumHeight(80)
         self.avo_table.setMaximumHeight(175)
         splitter.addWidget(self.avo_table)
         splitter.setStretchFactor(0, 4)

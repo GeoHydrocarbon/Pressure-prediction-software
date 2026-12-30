@@ -306,6 +306,22 @@ def _interp_history(ages_ma: np.ndarray, values: np.ndarray, age: float) -> floa
     return float(np.interp(age, ages_ma[order], values[order]))
 
 
+def _prepend_1d(arr: np.ndarray, val: Any) -> np.ndarray:
+    """Fast scalar prepend to 1D NumPy array without np.insert axis-normalization overhead."""
+    out = np.empty(arr.size + 1, dtype=arr.dtype)
+    out[0] = val
+    out[1:] = arr
+    return out
+
+
+def _prepend_ones_row(arr: np.ndarray, ncols: int) -> np.ndarray:
+    """Fast row-of-ones prepend to 2D NumPy array without np.vstack overhead."""
+    out = np.empty((arr.shape[0] + 1, ncols), dtype=float)
+    out[0, :] = 1.0
+    out[1:, :] = arr
+    return out
+
+
 def _solve_tridiag(lower: np.ndarray, diag: np.ndarray, upper: np.ndarray, rhs: np.ndarray) -> np.ndarray:
     """Solve tridiagonal system using SciPy LAPACK banded solver."""
     n = len(diag)
@@ -315,7 +331,7 @@ def _solve_tridiag(lower: np.ndarray, diag: np.ndarray, upper: np.ndarray, rhs: 
     ab[0, 1:] = upper
     ab[1, :] = diag
     ab[2, :-1] = lower
-    return solve_banded((1, 1), ab, rhs)
+    return solve_banded((1, 1), ab, rhs, overwrite_ab=True, overwrite_b=False, check_finite=False)
 
 
 def _solve_thermal_step(
@@ -783,55 +799,55 @@ def _run_forward_pass(
                     h_solid[0] += dh_s
                     return
 
-                h_solid = np.insert(h_solid, 0, dh_s)
-                phi = np.insert(phi, 0, lith.phi0)
-                phi0 = np.insert(phi0, 0, lith.phi0)
-                beta_stress = np.insert(beta_stress, 0, lith.beta_stress_for(consts.rho_water_ref, consts.gravity))
-                rho_m = np.insert(rho_m, 0, lith.rho_matrix)
-                cp_m = np.insert(cp_m, 0, lith.heat_capacity)
-                k_m20 = np.insert(k_m20, 0, lith.k_matrix_20)
-                rad_m = np.insert(rad_m, 0, lith.radiogenic_heat)
-                log10_k_ref = np.insert(log10_k_ref, 0, lith.log10_k_ref)
-                phi_ref = np.insert(phi_ref, 0, lith.phi_ref)
-                perm_slope = np.insert(perm_slope, 0, lith.perm_slope)
-                k_min = np.insert(k_min, 0, lith.k_min)
-                k_max = np.insert(k_max, 0, lith.k_max)
+                h_solid = _prepend_1d(h_solid, dh_s)
+                phi = _prepend_1d(phi, lith.phi0)
+                phi0 = _prepend_1d(phi0, lith.phi0)
+                beta_stress = _prepend_1d(beta_stress, lith.beta_stress_for(consts.rho_water_ref, consts.gravity))
+                rho_m = _prepend_1d(rho_m, lith.rho_matrix)
+                cp_m = _prepend_1d(cp_m, lith.heat_capacity)
+                k_m20 = _prepend_1d(k_m20, lith.k_matrix_20)
+                rad_m = _prepend_1d(rad_m, lith.radiogenic_heat)
+                log10_k_ref = _prepend_1d(log10_k_ref, lith.log10_k_ref)
+                phi_ref = _prepend_1d(phi_ref, lith.phi_ref)
+                perm_slope = _prepend_1d(perm_slope, lith.perm_slope)
+                k_min = _prepend_1d(k_min, lith.k_min)
+                k_max = _prepend_1d(k_max, lith.k_max)
                 toc_val = src.toc_wt_pct if (src is not None and cell_fm_id >= 0) else 0.0
                 hi_val = src.resolve_hi(preset_catalog) if (src is not None and cell_fm_id >= 0) else 0.0
-                toc_arr = np.insert(toc_arr, 0, toc_val)
-                hi_arr = np.insert(hi_arr, 0, hi_val)
-                fm_id_arr = np.insert(fm_id_arr, 0, cell_fm_id)
+                toc_arr = _prepend_1d(toc_arr, toc_val)
+                hi_arr = _prepend_1d(hi_arr, hi_val)
+                fm_id_arr = _prepend_1d(fm_id_arr, cell_fm_id)
 
-                sigma_eff_max = np.insert(sigma_eff_max, 0, 0.0)
-                sig_hydro_max = np.insert(sig_hydro_max, 0, 0.0)
-                prev_sig_hydro = np.insert(prev_sig_hydro, 0, 0.0)
-                temp = np.insert(temp, 0, t_surf)
-                dp_comp = np.insert(dp_comp, 0, 0.0)
-                dp_total = np.insert(dp_total, 0, 0.0)
+                sigma_eff_max = _prepend_1d(sigma_eff_max, 0.0)
+                sig_hydro_max = _prepend_1d(sig_hydro_max, 0.0)
+                prev_sig_hydro = _prepend_1d(prev_sig_hydro, 0.0)
+                temp = _prepend_1d(temp, t_surf)
+                dp_comp = _prepend_1d(dp_comp, 0.0)
+                dp_total = _prepend_1d(dp_total, 0.0)
                 guo_tracker.prepend_deposited(1)
                 if guo_tracker_unconstrained is not None:
                     guo_tracker_unconstrained.prepend_deposited(1)
 
-                easy_ro_rem = np.vstack([np.ones((1, 20), dtype=float), easy_ro_rem])
-                kerogen_rem = np.vstack([np.ones((1, len(active_preset.e_kcal)), dtype=float), kerogen_rem])
-                kerogen_prev_tr = np.insert(kerogen_prev_tr, 0, 0.0)
-                kerogen_prev_oil_tr = np.insert(kerogen_prev_oil_tr, 0, 0.0)
-                kerogen_prev_gas_tr = np.insert(kerogen_prev_gas_tr, 0, 0.0)
-                oil_crack_rem = np.vstack([np.ones((1, len(OIL_CRACK_E_KCAL)), dtype=float), oil_crack_rem])
-                oil_crack_prev_tr = np.insert(oil_crack_prev_tr, 0, 0.0)
-                cum_cracked_oil = np.insert(cum_cracked_oil, 0, 0.0)
-                cum_sec_gas = np.insert(cum_sec_gas, 0, 0.0)
-                latest_tr = np.insert(latest_tr, 0, 0.0)
-                latest_gen = np.insert(latest_gen, 0, 0.0)
-                latest_gen_rate = np.insert(latest_gen_rate, 0, 0.0)
-                latest_expel = np.insert(latest_expel, 0, 0.0)
-                latest_oil_gen = np.insert(latest_oil_gen, 0, 0.0)
-                latest_gas_gen = np.insert(latest_gas_gen, 0, 0.0)
-                latest_sec_gas = np.insert(latest_sec_gas, 0, 0.0)
-                latest_oil_rate = np.insert(latest_oil_rate, 0, 0.0)
-                latest_gas_rate = np.insert(latest_gas_rate, 0, 0.0)
-                latest_oil_expel = np.insert(latest_oil_expel, 0, 0.0)
-                latest_gas_expel = np.insert(latest_gas_expel, 0, 0.0)
+                easy_ro_rem = _prepend_ones_row(easy_ro_rem, 20)
+                kerogen_rem = _prepend_ones_row(kerogen_rem, len(active_preset.e_kcal))
+                kerogen_prev_tr = _prepend_1d(kerogen_prev_tr, 0.0)
+                kerogen_prev_oil_tr = _prepend_1d(kerogen_prev_oil_tr, 0.0)
+                kerogen_prev_gas_tr = _prepend_1d(kerogen_prev_gas_tr, 0.0)
+                oil_crack_rem = _prepend_ones_row(oil_crack_rem, len(OIL_CRACK_E_KCAL))
+                oil_crack_prev_tr = _prepend_1d(oil_crack_prev_tr, 0.0)
+                cum_cracked_oil = _prepend_1d(cum_cracked_oil, 0.0)
+                cum_sec_gas = _prepend_1d(cum_sec_gas, 0.0)
+                latest_tr = _prepend_1d(latest_tr, 0.0)
+                latest_gen = _prepend_1d(latest_gen, 0.0)
+                latest_gen_rate = _prepend_1d(latest_gen_rate, 0.0)
+                latest_expel = _prepend_1d(latest_expel, 0.0)
+                latest_oil_gen = _prepend_1d(latest_oil_gen, 0.0)
+                latest_gas_gen = _prepend_1d(latest_gas_gen, 0.0)
+                latest_sec_gas = _prepend_1d(latest_sec_gas, 0.0)
+                latest_oil_rate = _prepend_1d(latest_oil_rate, 0.0)
+                latest_gas_rate = _prepend_1d(latest_gas_rate, 0.0)
+                latest_oil_expel = _prepend_1d(latest_oil_expel, 0.0)
+                latest_gas_expel = _prepend_1d(latest_gas_expel, 0.0)
 
             prepend_cell(dh_ret, fm_id)
             prepend_cell(dh_ext, -1)
@@ -1268,10 +1284,18 @@ def _run_forward_pass(
     )
 
 
-def run_1d_basin_model(config: BasinModelConfig) -> BasinSimulationResult:
+def run_1d_basin_model(
+    config: BasinModelConfig,
+    *,
+    initial_scales: Mapping[int, float] | None = None,
+    out_scales: dict[int, float] | None = None,
+) -> BasinSimulationResult:
     """Run 1D coupled basin model with optional fixed-point present-day thickness calibration."""
     plan, retained_formations = _prepare_chronological_plan(config)
-    scales = {i: 1.0 for i in range(len(retained_formations))}
+    scales = {
+        i: float(initial_scales[i]) if (initial_scales is not None and i in initial_scales) else 1.0
+        for i in range(len(retained_formations))
+    }
     res = _run_forward_pass(config, plan, retained_formations, scales)
 
     if config.calibrate_present_thickness:
@@ -1287,4 +1311,7 @@ def run_1d_basin_model(config: BasinModelConfig) -> BasinSimulationResult:
                 break
             res = _run_forward_pass(config, plan, retained_formations, scales)
 
+    if out_scales is not None:
+        out_scales.clear()
+        out_scales.update(scales)
     return res

@@ -19,13 +19,42 @@ UNITS = {
 CANONICAL_UNITS = {key: next(iter(values)) for key, values in UNITS.items()}
 RESERVED_FEATURES = {'well','Pp','source_row','source_file','source_file_row','role','prediction_valid','supervised_valid','Pp_pred'}
 
+def is_pressure_target(target_curve: str, unit: str = "") -> bool:
+    """Return True when the ML prediction target represents pore pressure (MPa/kPa/psi)."""
+    name = str(target_curve or "Pp").strip()
+    u = str(unit or "").strip()
+    return name == "Pp" or u in UNITS["Pp"]
+
+
+def resolve_target_unit(cfg: dict) -> str:
+    """Resolve canonical unit of the configured target_curve (supports arbitrary non-pressure curves)."""
+    data = cfg.get("data", cfg)
+    target = str(data.get("target_curve", "Pp") or "Pp").strip()
+    raw_unit = str(data.get("feature_units", {}).get(target, "") or "").strip()
+    if target in UNITS:
+        return CANONICAL_UNITS[target]
+    if raw_unit in UNITS["Pp"]:
+        return CANONICAL_UNITS["Pp"]
+    return raw_unit
+
+
+def target_display_label(target_curve: str, unit: str = "", *, english: bool = False) -> str:
+    """Human-readable axis/header label for a prediction target."""
+    name = str(target_curve or "Pp").strip()
+    u = str(unit or "").strip()
+    if is_pressure_target(name, u):
+        base = "Pressure" if english else ("压力" if name == "Pp" else name)
+        return f"{base} ({u or 'MPa'})"
+    return f"{name} ({u})" if u else name
+
+
 def selected_features(cfg):
     data=cfg.get('data',cfg)
     features=data.get('features',list(FEATURES))
     if not isinstance(features,(list,tuple)) or not features or len(features)>64 or any(not isinstance(k,str) or not k.strip() or k in RESERVED_FEATURES for k in features) or len(set(features))!=len(features):
-        raise ValueError('请选择 1～64 条不重复的输入曲线；压力目标不能同时作为输入')
+        raise ValueError('请选择 1～64 条不重复的输入曲线；目标曲线不能同时作为输入')
     target=data.get('target_curve','Pp')
-    if target in features:raise ValueError('压力目标曲线不能同时作为模型输入，避免标签泄漏')
+    if target in features:raise ValueError('预测目标曲线不能同时作为模型输入，避免标签泄漏')
     return tuple(features)
 
 def feature_units(cfg,features=None):
@@ -63,6 +92,12 @@ def validate_settings(cfg: dict) -> None:
     method = data.get("split_method", "well_holdout")
     if method not in ("random_points", "well_holdout",'leave_one_well_out'):
         raise ValueError("数据划分方式必须为 random_points、leave_one_well_out 或 well_holdout")
+    align = data.get("target_alignment", "exact")
+    if align not in ("exact", "sparse_linear"):
+        raise ValueError("目标对齐方式必须为 exact 或 sparse_linear")
+    max_gap = float(data.get("target_max_gap_m", 0.0) or 0.0)
+    if not math.isfinite(max_gap) or max_gap < 0:
+        raise ValueError("稀疏目标对齐的最大测井间距必须为非负米数")
     ratio = data.get("train_ratio", .8)
     if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not math.isfinite(ratio) or not 0 < ratio < 1:
         raise ValueError("训练比例必须为 0 与 1 之间的有限数")
@@ -70,6 +105,11 @@ def validate_settings(cfg: dict) -> None:
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**32 - 1:
         raise ValueError("随机种子必须为 0 至 4294967295 的整数")
     features=selected_features(cfg)
+    target=str(data.get('target_curve','Pp') or '').strip()
+    if not target or target == 'Depth':
+        raise ValueError('请选择有效的预测目标曲线（不能留空或选择深度列 Depth）')
+    if target in features:
+        raise ValueError('预测目标曲线不能同时作为模型输入，避免标签泄漏')
     units=data.get('feature_units',{})
     if not isinstance(units,dict) or any(not isinstance(v,str) for v in units.values()):raise ValueError('曲线单位必须为文本映射')
     for feature in features:
@@ -105,6 +145,8 @@ def validate_settings(cfg: dict) -> None:
     if not math.isfinite(float(physics["weight"])) or not 0 <= physics["weight"] < 1:
         raise ValueError("物理损失权重必须满足 0 <= weight < 1")
     if physics["enabled"]:
+        if not is_pressure_target(target, resolve_target_unit(cfg)):
+            raise ValueError('Eaton 物理约束仅适用于孔隙压力（MPa）目标曲线，预测其他曲线时请取消勾选物理约束')
         if not {"Depth","AC"}.issubset(features):raise ValueError('Eaton 物理约束需要把 Depth 和 AC 选为输入曲线')
         if physics["weight"] <= 0:
             raise ValueError("启用物理约束时权重必须大于 0")

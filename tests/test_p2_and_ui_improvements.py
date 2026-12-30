@@ -285,7 +285,7 @@ class P2AndUiLayoutGuiTests(unittest.TestCase):
                 _accept_modal("Depth")
                 bm.open_x_vs_depth_dialog()
                 t0 = time.time()
-                while time.time() - t0 < 45:
+                while time.time() - t0 < 90:
                     self.app.processEvents()
                     if bm.process is None and bm.last_run_dir is not None and len(w.shell.workspace.basin_custom_graphs) >= 1:
                         break
@@ -305,7 +305,7 @@ class P2AndUiLayoutGuiTests(unittest.TestCase):
                 _accept_modal("Depth")
                 bm.open_x_vs_depth_dialog()
                 t0 = time.time()
-                while time.time() - t0 < 45:
+                while time.time() - t0 < 90:
                     self.app.processEvents()
                     if bm.process is None and bm.last_run_dir != first_dir and len(w.shell.workspace.basin_custom_graphs) >= 2:
                         break

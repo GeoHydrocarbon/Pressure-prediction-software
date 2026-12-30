@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import sys
 import threading
+import time
 import traceback
 from typing import Any, Callable
 import zipfile
@@ -19,6 +20,9 @@ from .runtime import user_data_root
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB rotating threshold
 
 _dialog_open = False
+_last_popup_sig: tuple[str, str] | None = None
+_last_popup_closed_at: float = 0.0
+_DUPLICATE_POPUP_COOLDOWN_S = 10.0
 _prev_excepthook = None
 _prev_thread_hook = None
 _fault_log_stream = None
@@ -110,10 +114,15 @@ def log_exception(
 
 
 def _show_friendly_error(exc_type, exc_value, exc_tb, log_path: Path, parent_getter: Callable[[], Any] | None = None) -> None:
-    global _dialog_open
+    global _dialog_open, _last_popup_sig, _last_popup_closed_at
     if _dialog_open:
         return
     if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+        return
+    sig = (exc_type.__name__, str(exc_value).strip())
+    now = time.monotonic()
+    # Prevent timer-driven identical exceptions from trapping the user in an unclosable popup loop.
+    if sig == _last_popup_sig and (now - _last_popup_closed_at) < _DUPLICATE_POPUP_COOLDOWN_S:
         return
     try:
         from PySide6.QtCore import QCoreApplication, QThread
@@ -148,6 +157,8 @@ def _show_friendly_error(exc_type, exc_value, exc_tb, log_path: Path, parent_get
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.exec()
     finally:
+        _last_popup_sig = sig
+        _last_popup_closed_at = time.monotonic()
         _dialog_open = False
 
 

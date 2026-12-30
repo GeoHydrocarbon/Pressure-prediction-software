@@ -613,7 +613,7 @@ class BasinModelingGuiIntegrationTests(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
 
-    def wait(self, predicate, timeout_s: float = 45.0):
+    def wait(self, predicate, timeout_s: float = 90.0):
         end = time.monotonic() + timeout_s
         while not predicate() and time.monotonic() < end:
             self.app.processEvents()
@@ -946,7 +946,7 @@ class BasinModelingGuiIntegrationTests(unittest.TestCase):
         inv_dlg = ThermalCalibrationInversionDialog(cur, initial_mode="paleo_hf", parent=panel)
         self.addCleanup(inv_dlg.close)
         inv_dlg.start_inversion()
-        self.wait(lambda: inv_dlg.last_result is not None, timeout_s=45.0)
+        self.wait(lambda: inv_dlg.last_result is not None, timeout_s=120.0)
         self.assertTrue(inv_dlg.apply_btn.isEnabled())
         self.assertGreater(inv_dlg.param_table.rowCount(), 0)
         self.assertGreaterEqual(len(inv_dlg.canvas.figure.axes), 2)

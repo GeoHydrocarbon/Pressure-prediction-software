@@ -1,5 +1,5 @@
 """TrainingModuleUI controls and interactions."""
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QFormLayout, QLineEdit, QCheckBox, QSpinBox, QLabel
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QFormLayout, QGridLayout, QLineEdit, QCheckBox, QSpinBox, QLabel
 from ..ui_style import Card
 from ..algorithms.registry import ALGORITHM_SPECS
 
@@ -9,6 +9,8 @@ class TrainingModuleUI:
         page.addWidget(self.library.training_card)
         self.training_data_check=self.button(page,'检查所选训练井与曲线',lambda:self.start_task('audit',['--wells-only']))
         group = Card("训练方法与参数 · MLP");self.training_algorithm_card=group; form = QFormLayout(group)
+        self.split_method.setSizeAdjustPolicy(self.split_method.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.split_method.setMinimumContentsLength(12)
         form.addRow('训练模式',self.split_method);form.addRow('随机模式训练比例（%，默认 80）',self.train_percent)
         self.algorithm = self.combo([])
         for spec in ALGORITHM_SPECS.values():
@@ -46,17 +48,29 @@ class TrainingModuleUI:
                 self.tree_edits[name][key]=edit;form.addRow(titles[key],edit)
         form.setRowVisible(self.algorithm,False)
         page.addWidget(group)
-        physical = Card("可选物理约束");self.training_physics_card=physical; physform = QFormLayout(physical)
-        self.physical_enabled = QCheckBox("训练中加入 Eaton 软物理损失")
-        physform.addRow(self.physical_enabled)
+        physical = Card("可选物理约束");self.training_physics_card=physical
+        phys_root = QVBoxLayout(physical); phys_root.setSpacing(6)
+        self.physical_enabled = QCheckBox("训练中加入 Eaton 软物理损失（仅限孔隙压力 MPa 目标）")
+        phys_root.addWidget(self.physical_enabled)
+        self.physics_body = QWidget()
+        phys_grid = QGridLayout(self.physics_body); phys_grid.setContentsMargins(0, 2, 0, 0); phys_grid.setHorizontalSpacing(12); phys_grid.setVerticalSpacing(6)
         self.physics_edits = {}
-        for key, caption, low, high, decimals in (
+        phys_specs = (
             ("weight", "物理损失权重", 0, .9999, 4), ("eaton_exponent", "Eaton 指数", .01, 20, 4),
-            ("fluid_density", "流体密度（g/cc）", .01, 10, 4), ("rho_rock", "岩石密度（g/cc）", .01, 10, 4),
-            ("gravity", "重力加速度（m/s²）", .01, 100, 4), ("nac_a", "正常压实趋势 a", -100, 100, 9),
-            ("nac_b", "正常压实趋势 b", -100, 100, 6)):
-            edit = self.number(low, high, decimals); self.physics_edits[key] = edit; physform.addRow(caption, edit)
-        self.physical_enabled.toggled.connect(lambda on: [edit.setEnabled(on) for edit in self.physics_edits.values()])
+            ("fluid_density", "流体密度 (g/cc)", .01, 10, 4), ("rho_rock", "岩石密度 (g/cc)", .01, 10, 4),
+            ("gravity", "重力加速度 (m/s²)", .01, 100, 4), ("nac_a", "正常压实趋势 a", -100, 100, 9),
+            ("nac_b", "正常压实趋势 b", -100, 100, 6),
+        )
+        for idx, (key, caption, low, high, decimals) in enumerate(phys_specs):
+            edit = self.number(low, high, decimals); edit.setMinimumWidth(72); self.physics_edits[key] = edit
+            r, c = divmod(idx, 3)
+            phys_grid.addWidget(QLabel(caption), r, c * 2)
+            phys_grid.addWidget(edit, r, c * 2 + 1)
+        for col in (1, 3, 5):
+            phys_grid.setColumnStretch(col, 1)
+        phys_root.addWidget(self.physics_body)
+        self.physics_body.setVisible(False)
+        self.physical_enabled.toggled.connect(self._toggle_physics_body)
         page.addWidget(physical)
         self.training_smoke_button=self.button(page, "检查当前训练模式（小样本）", lambda: self.start_training_mode(True))
         self.training_button=self.button(page, "开始随机划分训练", lambda:self.start_training_mode(False))
@@ -77,12 +91,36 @@ class TrainingModuleUI:
         self.update_algorithm_controls()
         page.addStretch()
 
+    def _toggle_physics_body(self, on: bool):
+        show = bool(on) and self.physical_enabled.isEnabled()
+        self.physics_body.setVisible(show)
+        for edit in self.physics_edits.values():
+            edit.setEnabled(show)
+
+    def update_physics_availability(self,*_):
+        from ..config import is_pressure_target
+        if hasattr(self,'library') and self.library.active:
+            target=self.library.target.currentText().strip() or 'Pp'
+            t_unit=self.library.current_target_unit()
+            allow_eaton=is_pressure_target(target,t_unit)
+        else:
+            allow_eaton=True
+        if not allow_eaton and self.physical_enabled.isChecked():
+            self.physical_enabled.setChecked(False)
+        self.physical_enabled.setEnabled(allow_eaton)
+        if allow_eaton:
+            self.physical_enabled.setToolTip('启用后在 MLP 数据损失中加入 Eaton 软物理损失（仅适用于孔隙压力 MPa 目标）。')
+        else:
+            self.physical_enabled.setToolTip('当前预测目标不是孔隙压力（MPa），已自动禁用 Eaton 物理约束，避免物理公式单位冲突。')
+        self._toggle_physics_body(self.physical_enabled.isChecked())
+
     def update_algorithm_controls(self,*_):
         name=self.algorithm.currentData();is_mlp=name=='mlp'
         for edit in self.mlp_controls:self.training_form.setRowVisible(edit,is_mlp)
         for algorithm,edits in self.tree_edits.items():
             for edit in edits.values():self.training_form.setRowVisible(edit,algorithm==name)
         self.training_physics_card.setVisible(is_mlp)
+        self.update_physics_availability()
         title='模型训练 · '+self.algorithm.currentText()
         self.training_algorithm_card.caption=title
         if self.training_algorithm_card.caption_widget:self.training_algorithm_card.caption_widget.setText(title)

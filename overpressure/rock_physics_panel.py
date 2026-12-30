@@ -24,7 +24,9 @@ class RockPhysicsPanel(QWidget):
         super().__init__();self.owner=owner;self.process=None;self.models=[];self.drafts={}
         self.current_id=None;self.completed=None;self.cancelled=False;self.worker_error='';self.pending=''
         self.setMinimumSize(0,0)
-        root=QVBoxLayout(self);self.workflow_tabs=QTabWidget();root.addWidget(self.workflow_tabs,1)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
+        root=QVBoxLayout(self);root.setContentsMargins(4,4,4,4);root.setSpacing(4)
+        self.workflow_tabs=QTabWidget();self.workflow_tabs.setMinimumSize(0,0);root.addWidget(self.workflow_tabs,1)
         self.workflow_tabs.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
         from .well_rock_physics_panel import WellRockPhysicsPanel
         self.workflow=WellRockPhysicsPanel(owner);self.workflow.requested.connect(self.run_workflow_request)

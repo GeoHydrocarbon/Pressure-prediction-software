@@ -69,42 +69,60 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
     source = selected_paths(project,cfg)
     emit("stage", message="正在读取测井数据并预测；不使用当前开发井/盲井名单筛选新井。")
     features=bundle.features
+    target_curve = bundle.target_curve
+    target_unit = bundle.target_unit
+    target_is_pressure = bundle.target_is_pressure
     library_names=cfg.get('library_wells',[])
     if cfg.get('use_library') and not library_names:raise ValueError('请在井库清单中至少选择一口待预测井')
     if library_names:
         from ..well_library import read_library_frame
-        frame,sources,digest=read_library_frame(project,library_names,features,bundle.metadata.get('target_curve','Pp'),require_labels=False,expected_units=bundle.feature_units)
+        frame,sources,digest=read_library_frame(project,library_names,features,target_curve,require_labels=False,expected_units=bundle.feature_units,expected_target_unit=target_unit if not target_is_pressure else None)
         frame['reference_supplied']=np.isfinite(frame.Pp)
         frame['prediction_valid']=feature_validity(frame[list(features)].to_numpy(),features)
-        frame['supervised_valid']=frame.prediction_valid & np.isfinite(frame.Pp) & (frame.Pp>=0)
-        frame.attrs.update(sources=sources,source_sha256=digest)
+        frame['supervised_valid']=frame.prediction_valid & np.isfinite(frame.Pp) & ((frame.Pp>=0) if target_is_pressure else True)
+        frame.attrs.update(sources=sources,source_sha256=digest,target_curve=target_curve,target_unit=target_unit,target_is_pressure=target_is_pressure)
     else:
         frame = read_well_input(source, cfg["columns"], cfg["units"],features=features,expected_units=bundle.feature_units)
+        frame.attrs.update(target_curve=target_curve,target_unit=target_unit,target_is_pressure=target_is_pressure)
     if not frame.prediction_valid.any(): raise ValueError('没有井名和模型所需曲线均有效的预测点，请核对映射、单位与数据')
     frame["Pp_pred"] = bundle.predict(frame[list(features)].to_numpy())
     check_cancel()
     frame.loc[~frame.prediction_valid, "Pp_pred"] = np.nan
     fluid_density = float(cfg.get("fluid_density", 1.03))
     gravity = float(cfg.get("gravity", 9.8))
-    _attach_pressure_coefficient(frame, fluid_density=fluid_density, gravity=gravity)
+    if target_is_pressure:
+        _attach_pressure_coefficient(frame, fluid_density=fluid_density, gravity=gravity)
     low, high = (np.asarray(bundle.metadata["preprocessing"][key]) for key in ("minimum", "maximum"))
     x = frame[list(features)].to_numpy()
     frame["outside_training_range"] = ((x < low) | (x > high)).any(axis=1) & frame.prediction_valid
     measurement_path = [] if library_names else selected_paths(project,cfg,measured=True)
-    if library_names and any(any(c.get('role')=='measurement' for c in well['curves']) for well in project.settings.get('project_data',{}).get('wells',[]) if well['name'] in library_names):
+    if target_is_pressure and library_names and any(any(c.get('role')=='measurement' for c in well['curves']) for well in project.settings.get('project_data',{}).get('wells',[]) if well['name'] in library_names):
         from ..well_library import read_library_measurements
         points=read_library_measurements(project,library_names)
         measurement_path=['well_library_measurements']
-    elif measurement_path:
+    elif target_is_pressure and measurement_path:
         points = read_well_input(measurement_path, cfg["measurement_columns"], cfg["measurement_units"], measured=True)
+    elif library_names:
+        # Read raw target curve points directly so sparse core TOC / porosity depths (e.g. 2810.55 m)
+        # are matched against the dense continuous prediction curve via exact/linear depth matching.
+        from ..well_library import read_library_target_points
+        points = read_library_target_points(
+            project,
+            library_names,
+            target_curve,
+            expected_target_unit=target_unit if not target_is_pressure else None,
+        )
+        measurement_path = []
     else:
-        # Only supplied labels are measurement points; missing labels remain missing.
+        # Only supplied labels of the target curve are reference points; missing labels remain missing.
         points = frame.loc[frame.reference_supplied, ["source_row",'source_file','source_file_row', "well", "Depth", "Pp"]].copy()
-    matched = match_pressure_points(frame, points, gap)
+        measurement_path = []
+    matched = match_pressure_points(frame, points, gap, non_negative=target_is_pressure)
+    matched.attrs["target_is_pressure"] = target_is_pressure
     names = list(dict.fromkeys([*frame.well.dropna().astype(str), *matched.well.dropna().astype(str)]))
     roles = well_roles(bundle.metadata, names, cfg["independence_confirmed"])
     matched["evaluation_role"] = matched.well.map(roles)
-    table = evaluation_table(matched)
+    table = evaluation_table(matched, non_negative=target_is_pressure)
     present = set(table.loc[table.scope == "well", "well"])
     for name in names:
         if name not in present:
@@ -118,7 +136,9 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
     frame.to_csv(out / "predictions.csv", index=False, encoding="utf-8-sig")
     matched.to_csv(out / "reference_points.csv", index=False, encoding="utf-8-sig")
     table.to_csv(out / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
-    notes = {"workflow": "sparse_well_validation", "status": "running", "model": str(bundle.folder),"features":list(features),"feature_units":bundle.feature_units, "source_sha256": frame.attrs['source_sha256'],'sources':frame.attrs['sources'],
+    notes = {"workflow": "sparse_well_validation", "status": "running", "model": str(bundle.folder),"features":list(features),"feature_units":bundle.feature_units,
+             "target_curve": target_curve, "target_unit": target_unit, "target_is_pressure": target_is_pressure,
+             "source_sha256": frame.attrs['source_sha256'],'sources':frame.attrs['sources'],
              "measurement_source_sha256": points.attrs.get('source_sha256') if measurement_path else None,
              "reference_source": "separate_measurements" if measurement_path else "embedded_labels", "settings": cfg,
              "fluid_density": fluid_density, "gravity": gravity,
@@ -137,6 +157,7 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
         group.to_csv(pred_file,index=False,encoding='utf-8-sig')
         matched.loc[matched.well==name].to_csv(well_dir/(stem+'_measurements.csv'),index=False,encoding='utf-8-sig')
         valid_z=pd.to_numeric(group['Depth'],errors='coerce').dropna()
+        has_pc = bool(target_is_pressure and 'pressure_coefficient' in group and np.isfinite(group['pressure_coefficient']).any())
         files.append(dict(well=str(name),predictions='per_well/'+stem+'_predictions.csv',measurements='per_well/'+stem+'_measurements.csv',rows=len(group),valid_points=int(group.prediction_valid.sum())))
         per_well_files.append(dict(
             well=str(name),
@@ -146,29 +167,30 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
             valid_points=int(group.prediction_valid.sum()),
             depth_min=float(valid_z.min()) if len(valid_z) else 0.0,
             depth_max=float(valid_z.max()) if len(valid_z) else 0.0,
-            has_pressure_coefficient=bool(np.isfinite(group['pressure_coefficient']).any()),
+            has_pressure_coefficient=has_pc,
             evaluation_role=str(roles.get(str(name),'')),
         ))
     notes['per_well_files']=per_well_files
     pd.DataFrame(files).to_csv(out/'well_files.csv',index=False,encoding='utf-8-sig')
-    save_json(out / "evaluation_notes.json", {"dataset": "measured_pressure_points", "mape_definition": MAPE_RULE,
+    save_json(out / "evaluation_notes.json", {"dataset": "measured_pressure_points" if target_is_pressure else f"reference_{target_curve}", "target_curve": target_curve, "target_unit": target_unit, "mape_definition": MAPE_RULE,
               "matching_rule": notes["matching_rule"], "well_roles": roles,
-              "scope": "Only successfully matched measurement rows; missing pressure labels are not interpolated"})
+              "scope": "Only successfully matched measurement rows; missing labels are not interpolated"})
     from ..charts import pressure_figure, scatter_figure, save_figure
+    chart_target = "Pressure" if target_is_pressure else target_curve
     try:
         for index, name in enumerate(frame.well.dropna().astype(str).unique(), 1):
             check_cancel()
-            save_figure(pressure_figure(frame, name, observations=matched, max_gap_m=gap, source_label=ROLE_ENGLISH[roles[name]]), out / f"pressure_{index}.png")
+            save_figure(pressure_figure(frame, name, observations=matched, max_gap_m=gap, source_label=ROLE_ENGLISH[roles[name]], target_name=chart_target, target_unit=target_unit, non_negative=target_is_pressure), out / f"pressure_{index}.png")
         if matched.supervised_valid.any():
             check_cancel()
-            save_figure(scatter_figure(matched, source_label="Measured pressure points · matched depths"), out / "prediction_vs_reference.png")
+            save_figure(scatter_figure(matched, source_label=("Measured pressure points · matched depths" if target_is_pressure else f"Reference {target_curve} · matched depths"), target_name=chart_target, target_unit=target_unit, non_negative=target_is_pressure), out / "prediction_vs_reference.png")
         notes["status"] = "completed"; save_json(out / "metrics.json", notes)
     except BaseException as exc:
         notes.update(status="cancelled" if isinstance(exc, (Cancelled, KeyboardInterrupt)) else "failed", error=str(exc))
         save_json(out / "metrics.json", notes); raise
-    emit("stage", message=f"预测有效点 {int(frame.prediction_valid.sum())}；实测点 {len(matched)}，匹配 {int(matched.supervised_valid.sum())}；未匹配原因见 reference_points.csv。")
+    emit("stage", message=f"目标曲线 {target_curve}（{target_unit or '无单位'}）：预测有效点 {int(frame.prediction_valid.sum())}；参考点 {len(matched)}，匹配 {int(matched.supervised_valid.sum())}；未匹配原因见 reference_points.csv。")
     for name, role in roles.items(): emit("stage", message=f"{name}：{ROLE_LABELS[role]}")
-    if not matched.supervised_valid.any(): emit("stage", message="没有成功匹配的有效实测压力点：本次仅输出预测，不给出有效精度评价。")
+    if not matched.supervised_valid.any(): emit("stage", message="没有成功匹配的有效参考点：本次仅输出预测，不给出有效精度评价。")
     emit("completed", path=str(out), metrics=report)
     return out
 
@@ -176,8 +198,11 @@ def predict_new_wells(project, bundle_path, cancel_file=None):
 def predict_wells(project: Project, bundle_path, *, blind_only=False):
     bundle = ModelBundle(bundle_path)
     features=bundle.features
+    target_curve = bundle.target_curve
+    target_unit = bundle.target_unit
+    target_is_pressure = bundle.target_is_pressure
     from copy import deepcopy
-    cfg=deepcopy(project.settings);cfg['data'].update(features=list(features),feature_units=bundle.feature_units,target_curve=bundle.metadata.get('target_curve','Pp'))
+    cfg=deepcopy(project.settings);cfg['data'].update(features=list(features),feature_units=dict(bundle.feature_units, **{target_curve: target_unit}),target_curve=target_curve)
     project=Project(project.path,cfg)
     if bundle.metadata["purpose"] == "smoke_test":
         raise ValueError("冒烟试算模型仅用于验证链路，不能用于正式井预测或盲井评价")
@@ -196,7 +221,8 @@ def predict_wells(project: Project, bundle_path, *, blind_only=False):
     pred_cfg = project.settings.get("well_prediction", {})
     fluid_density = float(pred_cfg.get("fluid_density", 1.03))
     gravity = float(pred_cfg.get("gravity", 9.8))
-    _attach_pressure_coefficient(frame, fluid_density=fluid_density, gravity=gravity)
+    if target_is_pressure:
+        _attach_pressure_coefficient(frame, fluid_density=fluid_density, gravity=gravity)
     low = np.asarray(bundle.metadata["preprocessing"]["minimum"])
     high = np.asarray(bundle.metadata["preprocessing"]["maximum"])
     x = frame[list(features)].to_numpy()
@@ -214,6 +240,7 @@ def predict_wells(project: Project, bundle_path, *, blind_only=False):
         group.to_csv(pred_file, index=False, encoding="utf-8-sig")
         valid_z = pd.to_numeric(group["Depth"], errors="coerce").dropna()
         valid_pts = int(group["prediction_valid"].sum()) if "prediction_valid" in group else int(np.isfinite(group["Pp_pred"]).sum())
+        has_pc = bool(target_is_pressure and "pressure_coefficient" in group and np.isfinite(group["pressure_coefficient"]).any())
         per_well_files.append(dict(
             well=str(name),
             path="per_well/" + stem + "_predictions.csv",
@@ -222,15 +249,16 @@ def predict_wells(project: Project, bundle_path, *, blind_only=False):
             valid_points=valid_pts,
             depth_min=float(valid_z.min()) if len(valid_z) else 0.0,
             depth_max=float(valid_z.max()) if len(valid_z) else 0.0,
-            has_pressure_coefficient=bool(np.isfinite(group["pressure_coefficient"]).any()),
+            has_pressure_coefficient=has_pc,
             evaluation_role="excluded_blind_well" if blind_only else "",
         ))
-    save_json(out / "metrics.json", {"status": "completed", "model": str(bundle.folder), "fluid_density": fluid_density, "gravity": gravity, "source_sha256": audit.report["source_sha256"], "blind_only": blind_only, "wells": report, "per_well_files": per_well_files})
-    evaluation_table(frame).to_csv(out / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
+    save_json(out / "metrics.json", {"status": "completed", "model": str(bundle.folder), "target_curve": target_curve, "target_unit": target_unit, "target_is_pressure": target_is_pressure, "fluid_density": fluid_density, "gravity": gravity, "source_sha256": audit.report["source_sha256"], "blind_only": blind_only, "wells": report, "per_well_files": per_well_files})
+    evaluation_table(frame, non_negative=target_is_pressure).to_csv(out / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
     from ..charts import pressure_figure, scatter_figure, save_figure
-    save_figure(scatter_figure(frame, source_label="Independent blind-well evaluation" if blind_only else "Well prediction · supplied reference labels"), out / "prediction_vs_reference.png")
-    save_json(out / "evaluation_notes.json", {"dataset": "blind_wells" if blind_only else "well_prediction", "mape_definition": MAPE_RULE})
+    chart_target = "Pressure" if target_is_pressure else target_curve
+    save_figure(scatter_figure(frame, source_label="Independent blind-well evaluation" if blind_only else "Well prediction · supplied reference labels", target_name=chart_target, target_unit=target_unit, non_negative=target_is_pressure), out / "prediction_vs_reference.png")
+    save_json(out / "evaluation_notes.json", {"dataset": "blind_wells" if blind_only else "well_prediction", "target_curve": target_curve, "target_unit": target_unit, "mape_definition": MAPE_RULE})
     for index, well in enumerate(frame.well.dropna().unique()):
-        save_figure(pressure_figure(frame, well), out / f"pressure_{index + 1}.png")
+        save_figure(pressure_figure(frame, well, target_name=chart_target, target_unit=target_unit, non_negative=target_is_pressure), out / f"pressure_{index + 1}.png")
     emit("completed", path=str(out), metrics=report)
     return out

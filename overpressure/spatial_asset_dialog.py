@@ -2,18 +2,29 @@
 from pathlib import Path
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog,QVBoxLayout,QFormLayout,QLabel,QComboBox,QCheckBox,
-    QDialogButtonBox,QSpinBox,QTableWidget,QTableWidgetItem,QTabWidget,QScrollArea,QWidget,QAbstractItemView)
+from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QLineEdit,QPushButton,QComboBox,QCheckBox,
+    QDialogButtonBox,QSpinBox,QTableWidget,QTableWidgetItem,QTabWidget,QScrollArea,QWidget,QAbstractItemView,QFileDialog)
 from .spatial_table import DEFAULT_IMPORT,preview_source,read_spatial_table
 from .ui_style import polish_layouts,WindowBoundsGuard
 
 
 class AssetDialog(QDialog):
-    def __init__(self,parent,path,kind,forced_well='',initial=None):
-        super().__init__(parent);self.path=str(Path(path).resolve());self.kind=kind;self.forced_well=forced_well
+    def __init__(self,parent,path=None,kind='coordinates',forced_well='',initial=None,*,start_dir=''):
+        super().__init__(parent)
+        self.path=str(Path(path).resolve()) if path else ''
+        self._start_dir=str(start_dir or (str(Path(self.path).parent) if self.path else ''))
+        self.kind=kind;self.forced_well=forced_well
         initial=initial or {};options=dict(DEFAULT_IMPORT,**initial.get('table_import',{}))
         self.setWindowTitle('导入井口坐标' if kind=='coordinates' else '导入井轨迹' if kind=='trajectory' else '导入井对比曲线')
-        self.resize(880,820);layout=QVBoxLayout(self);filename=QLabel(self.path);filename.setWordWrap(True);layout.addWidget(filename)
+        self.resize(880,820);layout=QVBoxLayout(self)
+        file_row=QHBoxLayout();file_row.setContentsMargins(0,0,0,0)
+        file_row.addWidget(QLabel('数据文件:'))
+        self.file_edit=QLineEdit(self.path);self.file_edit.setReadOnly(True)
+        self.file_edit.setPlaceholderText('请点击右侧“浏览…”选择数据文件（Excel / CSV / TXT）')
+        self.browse_btn=QPushButton('浏览…')
+        self.browse_btn.clicked.connect(self._browse_file)
+        file_row.addWidget(self.file_edit,1);file_row.addWidget(self.browse_btn)
+        layout.addLayout(file_row)
         body=QWidget();form=QFormLayout(body);self.form=form
         self.header_row=QSpinBox();self.header_row.setRange(0,1000000);self.header_row.setSpecialValueText('无表头（自动生成列名）');self.header_row.setValue(options['header_row'])
         self.data_row=QSpinBox();self.data_row.setRange(1,1000000);self.data_row.setValue(options['data_row'])
@@ -25,7 +36,7 @@ class AssetDialog(QDialog):
         self.encoding=QComboBox()
         for title,value in [('自动（UTF-8 / GB18030）','auto'),('UTF-8','utf-8-sig'),('GB18030 / GBK','gb18030')]:self.encoding.addItem(title,value)
         self.encoding.setCurrentIndex(self.encoding.findData(options['encoding']));form.addRow('文本编码',self.encoding)
-        excel=Path(path).suffix.lower()=='.xlsx';self.delimiter.setEnabled(not excel);self.encoding.setEnabled(not excel)
+        excel=bool(self.path) and Path(self.path).suffix.lower() in ('.xlsx','.xls');self.delimiter.setEnabled(not excel);self.encoding.setEnabled(not excel)
         self.trajectory_mode=QComboBox();self.trajectory_mode.addItem('深度 + X / Y（现有方式）','xy');self.trajectory_mode.addItem('MD + 方位角 + 井斜角（最小曲率法）','survey')
         self.trajectory_mode.setCurrentIndex(max(0,self.trajectory_mode.findData(initial.get('trajectory_mode','xy'))))
         if kind=='trajectory':form.addRow('轨迹导入方式',self.trajectory_mode)
@@ -64,7 +75,33 @@ class AssetDialog(QDialog):
         for combo in self.columns.values():combo.currentIndexChanged.connect(self.validate_preview)
         self.trajectory_mode.currentIndexChanged.connect(self.update_mode)
         for combo in (self.depth_unit,self.angle_unit,self.initial_segment):combo.currentIndexChanged.connect(self.validate_preview)
-        self.update_mode();self.refresh_preview();polish_layouts(self);self.screen_guard=WindowBoundsGuard(self)
+        self.update_mode()
+        if self.path:
+            self.refresh_preview()
+        else:
+            self.status.setText('请先点击上方“浏览…”选择数据文件（Excel / CSV / TXT）。')
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+        polish_layouts(self);self.screen_guard=WindowBoundsGuard(self)
+
+    def _browse_file(self):
+        start=str(Path(self.path).parent) if self.path else self._start_dir
+        chosen,_=QFileDialog.getOpenFileName(
+            self,
+            '选择井数据文件',
+            start,
+            '井数据 (*.xlsx *.xls *.csv *.txt *.dat);;所有文件 (*)',
+        )
+        if chosen:
+            self.load_file(chosen)
+
+    def load_file(self,path):
+        self.path=str(Path(path).resolve())
+        self._start_dir=str(Path(self.path).parent)
+        self.file_edit.setText(self.path)
+        excel=Path(self.path).suffix.lower() in ('.xlsx','.xls')
+        self.delimiter.setEnabled(not excel);self.encoding.setEnabled(not excel)
+        self.last_headers=None
+        self.refresh_preview()
 
     def import_options(self):
         return dict(header_row=self.header_row.value(),data_row=self.data_row.value(),delimiter=self.delimiter.currentData(),encoding=self.encoding.currentData())
@@ -81,6 +118,11 @@ class AssetDialog(QDialog):
 
     def refresh_preview(self,*_):
         self.parsed=None
+        if not self.path:
+            self.source_preview.setRowCount(0);self.table_preview.setRowCount(0)
+            self.status.setText('请先点击上方“浏览…”选择数据文件（Excel / CSV / TXT）。')
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+            return
         try:
             rows=preview_source(self.path,self.encoding.currentData());self.source_preview.setRowCount(len(rows))
             for i,(number,text) in enumerate(rows):
@@ -126,6 +168,9 @@ class AssetDialog(QDialog):
             self.status.setText(str(exc));self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
 
     def accept(self):
+        if not self.path:
+            self.status.setText('请先点击上方“浏览…”选择数据文件。')
+            return
         try:
             from .well_spatial import read_asset
             _,frame=read_asset(self.config())

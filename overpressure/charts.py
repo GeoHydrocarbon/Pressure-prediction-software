@@ -212,22 +212,23 @@ def finish_style(figure, style=None):
     return apply_typography(figure,style)
 
 
-def training_figure(history, style=None):
+def training_figure(history, style=None, *, target_unit="MPa"):
     figure = figure_shell(style)
     ax = figure.subplots()
     ax.plot(history["epoch"], history["train_data"], label="Training data MSE", color="#23628b")
     if "validation_data" in history:
         ax.plot(history["epoch"], history["validation_data"], label="Validation data MSE", color="#c18555", linewidth=1.6)
     unit=history['iteration_unit'].iloc[0] if 'iteration_unit' in history else 'epochs'
-    ax.set(xlabel={'trees':'Number of trees','boosting_rounds':'Boosting round'}.get(unit,'Epoch'), ylabel="MSE (MPa squared)", title="Training and internal validation" if "validation_data" in history else "Final refit: fixed iterations, no validation or blind wells")
+    ylabel = f"MSE ({target_unit}²)" if target_unit else "MSE"
+    ax.set(xlabel={'trees':'Number of trees','boosting_rounds':'Boosting round'}.get(unit,'Epoch'), ylabel=ylabel, title="Training and internal validation" if "validation_data" in history else "Final refit: fixed iterations, no validation or blind wells")
     ax.grid(alpha=.2); ax.legend()
     return finish_style(figure, style)
 
 
-def pressure_figure(frame, well, style=None, observations=None, max_gap_m=0, source_label=None):
+def pressure_figure(frame, well, style=None, observations=None, max_gap_m=0, source_label=None, *, target_name="Pressure", target_unit="MPa", non_negative=True):
     frame = frame.loc[frame.well.astype(str) == str(well)].sort_values("Depth", kind="stable")
     if frame.empty:
-        raise ValueError("未找到该井的压力数据")
+        raise ValueError("未找到该井的预测数据")
     figure = figure_shell(style); ax = figure.subplots()
     depth = frame.Depth.to_numpy(dtype=float)
     differences = np.diff(depth); positive = differences[np.isfinite(differences) & (differences > 0)]
@@ -239,33 +240,36 @@ def pressure_figure(frame, well, style=None, observations=None, max_gap_m=0, sou
             ax.plot(np.insert(values, breaks, np.nan), np.insert(depth, breaks, np.nan), label=label, color=color, linewidth=1.1)
     if observations is not None:
         points = observations.loc[observations.well.astype(str) == str(well)]
-        valid = np.isfinite(points.Depth) & (points.Depth >= 0) & np.isfinite(points.Pp) & (points.Pp >= 0)
+        valid = np.isfinite(points.Depth) & (points.Depth >= 0) & np.isfinite(points.Pp) & ((points.Pp >= 0) if non_negative else True)
         matched = points.match_status.isin(["matched_exact", "matched_interpolated"])
         shown = points.loc[valid & matched]
-        if len(shown): ax.scatter(shown.Pp, shown.Depth, marker="o", s=38, facecolor="#c77d45", edgecolor="white", linewidth=.8, zorder=4, label="Measured pressure")
+        obs_label = "Measured pressure" if target_name == "Pressure" else f"Measured {target_name}"
+        if len(shown): ax.scatter(shown.Pp, shown.Depth, marker="o", s=38, facecolor="#c77d45", edgecolor="white", linewidth=.8, zorder=4, label=obs_label)
         unmatched = points.loc[valid & ~matched]
         if len(unmatched): ax.scatter(unmatched.Pp, unmatched.Depth, marker="x", s=38, color="#9a6266", linewidth=1.2, zorder=4, label="Unmatched measurement")
-    ax.invert_yaxis(); ax.set(xlabel="Pressure (MPa)", ylabel="Depth (m)", title=str(well))
+    xlabel = f"{target_name} ({target_unit})" if target_unit else str(target_name)
+    ax.invert_yaxis(); ax.set(xlabel=xlabel, ylabel="Depth (m)", title=str(well))
     ax.grid(alpha=.2); ax.legend()
     if source_label: figure.supxlabel(source_label)
     return finish_style(figure, style)
 
 
-def folds_figure(frame, style=None):
+def folds_figure(frame, style=None, *, target_unit="MPa"):
     figure = figure_shell(style); ax = figure.subplots()
     positions = np.arange(len(frame))
     ax.bar(positions - .18, frame.mae, .36, label="MAE")
     ax.bar(positions + .18, frame.rmse, .36, label="RMSE")
     ax.set_xticks(positions, frame.validation_well.astype(str))
-    ax.set(ylabel="Error (MPa)", title="Leave-one-development-well-out validation")
+    ylabel = f"Error ({target_unit})" if target_unit else "Error"
+    ax.set(ylabel=ylabel, title="Leave-one-development-well-out validation")
     ax.legend(); ax.grid(axis="y", alpha=.2)
     return finish_style(figure, style)
 
 
-def scatter_figure(frame, well=None, style=None, source_label="Evaluation"):
+def scatter_figure(frame, well=None, style=None, source_label="Evaluation", *, target_name="Pressure", target_unit="MPa", non_negative=None):
     style = style or FigureStyle()
     selected = frame if well is None else frame.loc[frame.well.astype(str) == str(well)]
-    pairs = paired_points(selected)
+    pairs = paired_points(selected, non_negative=non_negative)
     figure = figure_shell(style); ax = figure.subplots()
     if not pairs.empty:
         groups = list(pairs.groupby("well", sort=False)) if "well" in pairs else [("Points", pairs)]
@@ -274,7 +278,7 @@ def scatter_figure(frame, well=None, style=None, source_label="Evaluation"):
                        edgecolors="none", label=str(name), rasterized=True)
         # Match axis ranges to make bias visible without adding a reference line.
         low = float(min(pairs.Pp.min(), pairs.Pp_pred.min())); high = float(max(pairs.Pp.max(), pairs.Pp_pred.max()))
-        pad = max((high - low) * .06, .5); ax.set_xlim(low - pad, high + pad); ax.set_ylim(low - pad, high + pad)
+        pad = max((high - low) * .06, .05 if abs(high - low) < 5 else .5); ax.set_xlim(low - pad, high + pad); ax.set_ylim(low - pad, high + pad)
         ax.set_aspect("equal", adjustable="box")
         result = metrics(pairs.Pp, pairs.Pp_pred)
         r2 = f"{result['r2']:.3f}" if result["r2"] is not None else "N/A"
@@ -283,7 +287,9 @@ def scatter_figure(frame, well=None, style=None, source_label="Evaluation"):
         if len(groups) > 1: ax.legend(loc="upper left", ncol=min(3, len(groups)), markerscale=1.5)
     else:
         ax.text(.5, .5, "No valid reference/prediction pairs", ha="center", va="center", transform=ax.transAxes)
-    ax.set(xlabel="Reference pressure (MPa)", ylabel="Predicted pressure (MPa)", title="Prediction vs reference" + (f" · {well}" if well else ""))
+    t_lower = "pressure" if target_name == "Pressure" else str(target_name)
+    unit_sfx = f" ({target_unit})" if target_unit else ""
+    ax.set(xlabel=f"Reference {t_lower}{unit_sfx}", ylabel=f"Predicted {t_lower}{unit_sfx}", title="Prediction vs reference" + (f" · {well}" if well else ""))
     figure.supxlabel(source_label)
     return finish_style(figure, style)
 

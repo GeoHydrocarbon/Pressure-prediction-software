@@ -72,9 +72,13 @@ def predict(project, bundle_path, *, full=False, line_range=None, trace_start=0,
     block_size = min(block_traces, max(1, MAX_BLOCK_POINTS // ns))
     out = project.resolve(cfg["output_dir"]) / ("seismic_volumes" if volume else "seismic_trials") / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     out.mkdir(parents=True)
+    target_curve = bundle.target_curve
+    target_unit = bundle.target_unit
+    target_is_pressure = bundle.target_is_pressure
     report = {"status": "running", "purpose": "seismic_volume" if volume else "seismic_trial", "model": str(bundle.folder),"features":list(bundle.features),"feature_units":bundle.feature_units,
+              "target_curve": target_curve, "target_unit": target_unit, "target_is_pressure": target_is_pressure,
               "model_weights_sha256": bundle.metadata["weights_sha256"], "input_inspection": inspection,
-              "time_depth": cfg["time_depth"], "project": cfg, "output_domain": "input_time_grid", "pressure_unit": "MPa",
+              "time_depth": cfg["time_depth"], "project": cfg, "output_domain": "input_time_grid", "pressure_unit": target_unit or ("MPa" if target_is_pressure else "无量纲"),
               "time_depth_relation":dict(id=seismic.get('time_depth_id'),name=seismic.get('time_depth_name'),source='explicit_selection' if seismic.get('time_depth_id') else 'project_configuration'),
               "null_value": "NaN", "valid_mask": "validity.sgy: 1=predicted, 0=invalid", "shape": [trace_count, ns],
               "block_traces": block_size, "peak_block_points": 0, "outside_training_range_points": 0,

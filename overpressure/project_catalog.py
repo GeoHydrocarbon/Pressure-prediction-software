@@ -37,10 +37,9 @@ class ProjectCatalog(QWidget):
 
     def add_asset(self,kind):
         from .ui_style import cleanup_dialog
-        path,_=QFileDialog.getOpenFileName(self,'选择井数据','','表格 (*.csv *.xlsx *.txt)')
-        if not path:return
         try:
-            dialog=AssetDialog(self,path,kind)
+            start_dir=str(self.owner.project.path.parent) if getattr(self.owner,'project',None) is not None else ''
+            dialog=AssetDialog(self,None,kind,start_dir=start_dir)
             try:
                 if dialog.exec()==QDialog.DialogCode.Accepted:
                     from .well_spatial import read_asset

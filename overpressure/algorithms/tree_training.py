@@ -28,11 +28,16 @@ def train(project, *, smoke=False, cancel_file=None, _prepared=None, _refit_sele
     y = {key:frame.Pp.to_numpy(dtype=np.float32) for key,frame in splits.items()}
     run = project.resolve(cfg['output_dir'])/'models'/(datetime.now().strftime('%Y%m%d_%H%M%S_%f')+('_smoke_' if smoke else '_')+name)
     run.mkdir(parents=True, exist_ok=False)
+    from ..config import is_pressure_target, resolve_target_unit
+    target_curve = str(cfg['data'].get('target_curve', 'Pp') or 'Pp').strip()
+    target_unit = resolve_target_unit(cfg)
+    target_is_pressure = is_pressure_target(target_curve, target_unit)
+    algo_title = 'RF' if name == 'rf' else 'XGBoost'
     meta = dict(schema_version=1, software_version=__version__, algorithm=name, status='running',
                 purpose='smoke_test' if smoke else 'final_refit' if _refit_selection else 'training',
-                display_name=f"{'RF' if name == 'rf' else 'XGBoost'} · {datetime.now():%Y-%m-%d %H:%M:%S.%f}",
+                display_name=f"{algo_title} · {target_curve} · {datetime.now():%Y-%m-%d %H:%M:%S.%f}" if not target_is_pressure else f"{algo_title} · {datetime.now():%Y-%m-%d %H:%M:%S.%f}",
                 created_at=datetime.now().astimezone().isoformat(), features=list(features), feature_units=feature_units(cfg,features),
-                target_curve=cfg['data'].get('target_curve','Pp'), architecture=dict(params), project=cfg, physics=dict(cfg['physics']),
+                target_curve=target_curve, target_unit=target_unit, target_is_pressure=target_is_pressure, architecture=dict(params), project=cfg, physics=dict(cfg['physics']),
                 source_sha256=prepared.audit.report['source_sha256'], blind_wells_excluded=cfg['data']['blind_wells'],
                 split={key:dict(wells=list(frame.well.unique()), rows=len(frame)) for key,frame in splits.items()},
                 split_strategy=dict(method='all_development_refit' if _refit_selection else 'well_holdout') if _prepared else prepared.audit.report['split_strategy'],
@@ -92,14 +97,15 @@ def train(project, *, smoke=False, cancel_file=None, _prepared=None, _refit_sele
         bundle = TreeBundle(run)
         pd.DataFrame(history).to_csv(run/'history.csv',index=False,encoding='utf-8-sig')
         from ..charts import training_figure, scatter_figure, save_figure
-        figure = training_figure(pd.DataFrame(history)); figure.axes[0].set_xlabel('Number of trees' if name == 'rf' else 'Boosting round')
+        figure = training_figure(pd.DataFrame(history), target_unit=target_unit); figure.axes[0].set_xlabel('Number of trees' if name == 'rf' else 'Boosting round')
         save_figure(figure,run/'training_curve.png')
         if 'validation' in splits:
             predictions = splits['validation'].copy(); predictions['Pp_pred'] = bundle.predict(x['validation'])
+            predictions.attrs['target_is_pressure'] = target_is_pressure
             meta['internal_validation_metrics'] = metrics(predictions.Pp,predictions.Pp_pred)
             predictions.to_csv(run/'validation_predictions.csv',index=False,encoding='utf-8-sig')
-            evaluation_table(predictions).to_csv(run/'evaluation_metrics.csv',index=False,encoding='utf-8-sig')
-            save_figure(scatter_figure(predictions,source_label='Internal validation'+(' · SMOKE TEST' if smoke else '')),run/'prediction_vs_reference.png')
+            evaluation_table(predictions, non_negative=target_is_pressure).to_csv(run/'evaluation_metrics.csv',index=False,encoding='utf-8-sig')
+            save_figure(scatter_figure(predictions,source_label='Internal validation'+(' · SMOKE TEST' if smoke else ''),target_name='Pressure' if target_is_pressure else target_curve,target_unit=target_unit,non_negative=target_is_pressure),run/'prediction_vs_reference.png')
             save_json(run/'evaluation_notes.json',dict(dataset='internal_validation',mape_definition=MAPE_RULE))
         save_json(run/'manifest.json',meta)
         if _refit_selection: emit('completed',artifact='final_model',path=str(run),metrics=dict(trees=best,training_rows=len(x['train'])),smoke=smoke)

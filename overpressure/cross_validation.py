@@ -64,14 +64,19 @@ def cross_validate(project: Project, *, smoke=False, cancel_file=None):
         if combined.source_row.duplicated().any() or set(combined.well) != set(wells):
             raise ValueError("留一井输出出现重复行或缺失开发井")
         combined.to_csv(out / "oof_predictions.csv", index=False, encoding="utf-8-sig")
-        manifest.update(status="completed", pooled_metrics=metrics(combined.Pp, combined.Pp_pred),
+        from .config import is_pressure_target, resolve_target_unit
+        target_curve = str(cfg["data"].get("target_curve", "Pp") or "Pp").strip()
+        target_unit = resolve_target_unit(cfg)
+        target_is_pressure = is_pressure_target(target_curve, target_unit)
+        manifest.update(status="completed", target_curve=target_curve, target_unit=target_unit, target_is_pressure=target_is_pressure,
+                        pooled_metrics=metrics(combined.Pp, combined.Pp_pred),
                         macro_metrics={key: float(np.mean([row[key] for row in rows])) for key in ("mae", "rmse", "bias")},
                         suggested_refit_epochs=int(np.median([row["best_epoch"] for row in rows])))
         from .charts import folds_figure, scatter_figure, save_figure
         from .evaluation import evaluation_table, MAPE_RULE
-        save_figure(folds_figure(pd.DataFrame(rows)), out / "fold_errors.png")
-        save_figure(scatter_figure(combined, source_label="Leave-one-well-out" + (" · SMOKE TEST" if smoke else "")), out / "prediction_vs_reference.png")
-        evaluation_table(combined).to_csv(out / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
+        save_figure(folds_figure(pd.DataFrame(rows), target_unit=target_unit), out / "fold_errors.png")
+        save_figure(scatter_figure(combined, source_label="Leave-one-well-out" + (" · SMOKE TEST" if smoke else ""), target_name="Pressure" if target_is_pressure else target_curve, target_unit=target_unit, non_negative=target_is_pressure), out / "prediction_vs_reference.png")
+        evaluation_table(combined, non_negative=target_is_pressure).to_csv(out / "evaluation_metrics.csv", index=False, encoding="utf-8-sig")
         save_json(out / "evaluation_notes.json", {"dataset": "development_well_oof", "mape_definition": MAPE_RULE})
         save_json(out / "summary.json", manifest)
         emit("completed", artifact="cross_validation", path=str(out), smoke=smoke, metrics=manifest["pooled_metrics"])

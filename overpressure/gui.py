@@ -235,7 +235,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             try:
                 stat=Path(path).stat(); stamps.append((key,path,stat.st_size,stat.st_mtime_ns))
             except OSError: stamps.append((key,path,None,None))
-        mappings={key:dict(self.project_seismic_entry(path)['headers']) if self.project_seismic_entry(path) else dict(headers) for key,path in files.items()}
+        mappings={key:self.seismic_entry_headers(self.project_seismic_entry(path)) if self.project_seismic_entry(path) else dict(headers) for key,path in files.items()}
         return dict(files=files,headers=headers,input_headers=mappings), (str(self.project.path),tuple(stamps),json.dumps(mappings,sort_keys=True))
 
     def read_seismic_geometry(self):
@@ -317,7 +317,8 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             getattr(self, attr).setValue(cfg["training"][key])
         self.physical_enabled.setChecked(cfg["physics"]["enabled"] if cfg['algorithm']['name']=='mlp' else cfg['algorithm'].get('mlp_physics_enabled',False))
         for key, edit in self.physics_edits.items():
-            edit.setValue(cfg["physics"][key]); edit.setEnabled(self.physical_enabled.isChecked())
+            edit.setValue(cfg["physics"][key])
+        self.update_physics_availability()
         self.populate_tree_settings(cfg)
         self.td_method.setCurrentText('polynomial' if td['method']=='unset' else td["method"]); self.coefficients.setText(", ".join(map(str, td.get("coefficients", []))))
         self.td_file.setText(td.get("table_file", ""))
@@ -327,6 +328,7 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         if hasattr(self,"shell"): self.shell.project_changed()
         self.well_prediction.populate(self.project)
         self.well_prediction.refresh_library(cfg.get('well_prediction',{}).get('library_wells',[]))
+        self.well_prediction.update_model_target_info(self.bundle_path.text())
         self.traditional.populate(cfg)
         self.rock_physics.populate(cfg.get('rock_physics',{}))
         self.basin_modeling.populate(cfg.get('basin_modeling',{}))
@@ -344,7 +346,17 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
                     development_wells=self.train_files.names() if self.train_files.ready() else [],validation_wells=[],blind_wells=[])
         data.update(split_method="random_points" if self.split_method.currentIndex() == 0 else "leave_one_well_out", train_ratio=self.train_percent.value()/100)
         if self.library.active:
-            data.update(training_selection='well_library',development_wells=self.library.checked(self.library.well_list),blind_wells=[],validation_wells=[],features=self.library.checked(self.library.feature_list),target_curve=self.library.target.currentText() or self.settings['data'].get('target_curve','Pp'),feature_units=self.library.selected_units())
+            data.update(
+                training_selection='well_library',
+                development_wells=self.library.checked(self.library.well_list),
+                blind_wells=[],
+                validation_wells=[],
+                features=self.library.checked(self.library.feature_list),
+                target_curve=self.library.target.currentText() or self.settings['data'].get('target_curve','Pp'),
+                target_alignment=self.library.target_alignment.currentData() or 'exact',
+                target_max_gap_m=float(self.library.target_max_gap.value()),
+                feature_units=self.library.selected_units(),
+            )
         data['validation_wells']=[]
         if not independent_task:cfg["training"]["seed"] = int(self.seed.text().strip())
         cfg["well_prediction"] = self.well_prediction.collect()
@@ -848,8 +860,12 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             return []
         algorithm = str(info.get("algorithm") or "模型")
         model_label = str(info.get("name") or algorithm)
-        method_key = f"ml:{algorithm.lower()}"
-        base_pressure_name = f"预测压力·{algorithm}"
+        from .config import is_pressure_target
+        target_curve = str(report.get("target_curve") or "Pp").strip() or "Pp"
+        target_unit = str(report.get("target_unit") if report.get("target_unit") is not None else ("MPa" if target_curve == "Pp" else "")).strip()
+        target_is_pressure = bool(report.get("target_is_pressure")) if "target_is_pressure" in report else is_pressure_target(target_curve, target_unit)
+        method_key = f"ml:{algorithm.lower()}" if target_is_pressure else f"ml:{target_curve}:{algorithm.lower()}"
+        base_pressure_name = f"预测压力·{algorithm}" if target_is_pressure else f"预测·{target_curve}·{algorithm}"
         base_pc_name = f"预测压力系数·{algorithm}"
         fluid_density = float(report.get("fluid_density", 1.03))
 
@@ -927,8 +943,8 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
             }
             eval_role = item["evaluation_role"]
             role_label = ROLE_LABELS.get(eval_role, "")
-            curve_defs = [(base_pressure_name, "Pp_pred", "MPa")]
-            if item.get("has_pc"):
+            curve_defs = [(base_pressure_name, "Pp_pred", target_unit or ("MPa" if target_is_pressure else ""))]
+            if target_is_pressure and item.get("has_pc"):
                 curve_defs.append((base_pc_name, "pressure_coefficient", "无量纲"))
                 has_any_pc = True
             curves = []
@@ -973,8 +989,9 @@ class MainWindow(TrainingModuleUI, WellModuleUI, SeismicModuleUI, SeismicTimeDep
         self.shell.signature = None
         self.shell.refresh_tree()
         summary_names = f"{base_pressure_name}、{base_pc_name}" if has_any_pc else base_pressure_name
+        extra_note = f"，ρ_w={fluid_density:g} g/cm³" if has_any_pc else (f"，单位 {target_unit}" if target_unit else "")
         self.log.appendPlainText(
-            f"已将 {len(registered_wells)} 口井的机器学习预测曲线（{summary_names}，ρ_w={fluid_density:g} g/cm³）登记到左侧对应井下（仅用于对比展示，不参与模型训练）。"
+            f"已将 {len(registered_wells)} 口井的机器学习预测曲线（{summary_names}{extra_note}）登记到左侧对应井下（仅用于对比展示，不参与模型训练）。"
         )
         return registered_wells
 

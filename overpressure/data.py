@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
-from .config import FEATURES, Project, unit_factor, selected_features, feature_units
+from .config import FEATURES, Project, unit_factor, selected_features, feature_units, is_pressure_target, resolve_target_unit
 
 
 def read_table(path: Path, *, dtype=None, nrows=None, import_options=None) -> pd.DataFrame:
@@ -79,10 +79,15 @@ class PreparedData:
 def audit_wells(project: Project, *, require_labels=True, require_configured_wells=True) -> WellAudit:
     cfg = project.settings["data"]
     features=selected_features(project.settings)
+    target_name = str(cfg.get("target_curve", "Pp") or "Pp").strip()
+    target_unit = resolve_target_unit(project.settings)
+    pressure_mode = is_pressure_target(target_name, target_unit)
+    target_alignment = str(cfg.get("target_alignment", "exact") or "exact")
+    target_max_gap_m = float(cfg.get("target_max_gap_m", 0.0) or 0.0)
     library=cfg.get('training_selection')=='well_library'
     if library:
         from .well_library import read_library_frame
-        frame,sources,source_digest=read_library_frame(project,cfg['development_wells'],features,cfg.get('target_curve','Pp'),require_labels=require_labels)
+        frame,sources,source_digest=read_library_frame(project,cfg['development_wells'],features,target_name,require_labels=require_labels,expected_target_unit=target_unit or None,target_alignment=target_alignment,target_max_gap_m=target_max_gap_m)
         paths=[Path(source['path']) for source in sources]
         mapping={k:k for k in ('well','Depth',*features,'Pp')};raw=frame.copy()
     else:
@@ -102,7 +107,14 @@ def audit_wells(project: Project, *, require_labels=True, require_configured_wel
         values = numeric if library else numeric * (unit_factor(field,cfg["units"][field]) if field in ("Depth","AC","DEN","Ip","Pp") else 1.)
         frame[field] = values
         bad = ~np.isfinite(values)
-        domain = np.isfinite(values) & ((values < 0) if field in ("Depth", "Pp") else (values <= 0) if field in ("AC","DEN","Ip") else np.zeros(len(values),dtype=bool))
+        if field == "Depth":
+            domain = np.isfinite(values) & (values < 0)
+        elif field == "Pp":
+            domain = (np.isfinite(values) & (values < 0)) if pressure_mode else np.zeros(len(values), dtype=bool)
+        elif field in ("AC", "DEN", "Ip"):
+            domain = np.isfinite(values) & (values <= 0)
+        else:
+            domain = np.zeros(len(values), dtype=bool)
         for idx in np.flatnonzero(bad | domain):
             issues.append({"well": str(frame.well.iloc[idx]), "source_row": int(idx + 2),
                            "field": field, "source_value": str(original.iloc[idx]),
@@ -127,7 +139,10 @@ def audit_wells(project: Project, *, require_labels=True, require_configured_wel
     frame.loc[frame.well.isin(validation), "role"] = "validation"
     frame.loc[frame.well.isin(blind), "role"] = "blind"
     frame["prediction_valid"] = feature_validity(frame[list(features)].to_numpy(),features) & np.isfinite(frame.Depth) & (frame.Depth>=0)
-    frame["supervised_valid"] = frame.prediction_valid & np.isfinite(frame.Pp) & (frame.Pp >= 0) & ~invalid_names
+    frame["supervised_valid"] = frame.prediction_valid & np.isfinite(frame.Pp) & ((frame.Pp >= 0) if pressure_mode else True) & ~invalid_names
+    frame.attrs["target_curve"] = target_name
+    frame.attrs["target_unit"] = target_unit
+    frame.attrs["target_is_pressure"] = pressure_mode
     method = cfg.get("split_method", "well_holdout")
     strategy = {"method": method}
     if method=='leave_one_well_out':
@@ -170,11 +185,18 @@ def audit_wells(project: Project, *, require_labels=True, require_configured_wel
     if any(w["duplicate_depth_rows"] or w["depth_backsteps"] for w in per_well):
         warnings.append("存在重复深度或深度倒序，应核对后再训练。")
     report = {"source": str(paths[0]) if len(paths)==1 else [str(p) for p in paths], "sources":sources,"source_sha256": source_digest, "rows": len(frame),
-              "features": list(features), "canonical_units": {"Depth": "m", "AC": "us/ft", "DEN": "g/cc", "Ip": "g/cc*m/s", "Pp": "MPa"},
+              "features": list(features), "target_curve": target_name, "target_unit": target_unit, "target_is_pressure": pressure_mode,
+              "canonical_units": {"Depth": "m", "AC": "us/ft", "DEN": "g/cc", "Ip": "g/cc*m/s", "Pp": "MPa"},
               "issue_cells": len(issues_df), "issue_counts": issues_df.groupby("field").size().to_dict(),
               "unassigned_rows": int((frame.role == "unassigned").sum()), "wells": per_well, "warnings": warnings}
     report['canonical_units'].update(feature_units(project.settings,features))
-    if library:report['depth_alignment']='exact depth match rounded to 1e-6 m; no implicit interpolation'
+    report['canonical_units'][target_name] = target_unit
+    if library:
+        report['depth_alignment']=(
+            f'sparse target anchor with bounded linear feature sampling (max_gap_m={target_max_gap_m:g}; 0=auto 5x median step; no target interpolation)'
+            if target_alignment=='sparse_linear'
+            else 'exact depth match rounded to 1e-6 m; no implicit interpolation'
+        )
     report["split_strategy"] = strategy
     return WellAudit(frame, issues_df, report)
 

@@ -281,7 +281,8 @@ def run_basin_inversion(
     _emit(4, "正在执行反演前基准正演模拟…")
     orig_payload = deepcopy(payload)
     cfg_before, _, _, _ = build_model_config(orig_payload)
-    before_result = run_1d_basin_model(cfg_before)
+    warm_scales: dict[int, float] = {}
+    before_result = run_1d_basin_model(cfg_before, out_scales=warm_scales)
     before_metrics = _compute_calibration_metrics(before_result, obs_ro_tvd, obs_ro_val, obs_bht_tvd, obs_bht_temp)
 
     working_payload = deepcopy(orig_payload)
@@ -308,7 +309,9 @@ def run_basin_inversion(
             cand_q.setdefault("options", {})["max_dt_ma"] = eval_dt
             try:
                 cfg_q, _, _, _ = build_model_config(cand_q)
-                res_q = run_1d_basin_model(cfg_q)
+                if getattr(cfg_q, "guo_overpressure", None) is not None:
+                    cfg_q.guo_overpressure.enabled = False
+                res_q = run_1d_basin_model(cfg_q, initial_scales=warm_scales)
                 m_q = _compute_calibration_metrics(res_q, obs_ro_tvd, obs_ro_val, obs_bht_tvd, obs_bht_temp)
                 return float(m_q["bht_rmse"]) if m_q.get("bht_rmse") is not None else 1e6
             except Exception:
@@ -357,7 +360,9 @@ def run_basin_inversion(
         cand.setdefault("options", {})["max_dt_ma"] = eval_dt
         try:
             cfg_c, _, _, _ = build_model_config(cand)
-            res_c = run_1d_basin_model(cfg_c)
+            if getattr(cfg_c, "guo_overpressure", None) is not None:
+                cfg_c.guo_overpressure.enabled = False
+            res_c = run_1d_basin_model(cfg_c, initial_scales=warm_scales)
             m_c = _compute_calibration_metrics(res_c, obs_ro_tvd, obs_ro_val, obs_bht_tvd, obs_bht_temp)
             obj = _ro_objective(m_c, ro_metric)
         except Exception:

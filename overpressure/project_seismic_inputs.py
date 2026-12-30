@@ -5,7 +5,32 @@ from .config import UNITS
 from .volume_reader import stamp
 
 
+DEFAULT_SEISMIC_HEADERS = dict(
+    inline=189,
+    crossline=193,
+    x=181,
+    y=185,
+    coordinate_scalar=71,
+    coordinate_units=89,
+)
+
+
 class ProjectSeismicInputsUI:
+    def seismic_entry_headers(self, entry):
+        """Return complete header byte mapping for a seismic entry without crashing on legacy records."""
+        base = dict(DEFAULT_SEISMIC_HEADERS)
+        cfg_headers = self.settings.get('seismic', {}).get('header_fields') if hasattr(self, 'settings') else None
+        if isinstance(cfg_headers, dict):
+            base.update(cfg_headers)
+        if isinstance(entry, dict):
+            preflight_h = (entry.get('preflight') or {}).get('headers') if isinstance(entry.get('preflight'), dict) else None
+            if isinstance(preflight_h, dict):
+                base.update(preflight_h)
+            entry_h = entry.get('headers')
+            if isinstance(entry_h, dict):
+                base.update(entry_h)
+        return base
+
     def project_seismic_entry(self,path):
         if not path or not hasattr(self,'shell'):return None
         key=self.project.resolve(path)
@@ -31,9 +56,10 @@ class ProjectSeismicInputsUI:
         edit.setText(path)
         entry=self.project_seismic_entry(path)
         if entry:
+            entry_headers=self.seismic_entry_headers(entry)
             known=entry.get('unit','')
             saved=self.settings.get('seismic',{}).get('source_bindings',{}).get(kind,{})
-            if known not in UNITS[physical] and saved.get('path')==path and saved.get('headers')==entry['headers']:known=saved.get('unit','')
+            if known not in UNITS[physical] and saved.get('path')==path and saved.get('headers')==entry_headers:known=saved.get('unit','')
             unit.setCurrentIndex(unit.findText(known) if known in UNITS[physical] else -1)
             convention=entry.get('time_convention','twt')
             self.seismic_convention.setCurrentText(convention)
@@ -45,8 +71,10 @@ class ProjectSeismicInputsUI:
         for kind,edit,unit in (('density',self.den_path,self.den_unit),('impedance',self.ip_path,self.ip_unit)):
             entry=self.project_seismic_entry(edit.text().strip())
             if entry:
-                h=entry['headers'];lines.append(('密度' if kind=='density' else '波阻抗')+f"：Inline 字节 {h['inline']} / Crossline 字节 {h['crossline']}；{entry.get('time_convention','twt')}；源单位：{unit.currentText() or '待确认'}")
-        self.project_seismic_summary.setText('\n'.join(lines) or '直接选用项目中已导入的属性体，无需再次浏览文件。单位不明确时请确认。')
+                h=self.seismic_entry_headers(entry)
+                suffix='（缺道头记录，暂按项目默认）' if not isinstance(entry.get('headers'),dict) else ''
+                lines.append(('密度' if kind=='density' else '波阻抗')+f"：Inline 字节 {h['inline']} / Crossline 字节 {h['crossline']}；{entry.get('time_convention','twt')}；源单位：{unit.currentText() or '待确认'}{suffix}")
+        self.project_seismic_summary.setText('\n'.join(lines) or '直接选用项目中已导入的属性体，无需再次浏览文件；若源单位未自动匹配请手动确认。')
 
     def collect_project_seismic_inputs(self,cfg):
         seismic=cfg['seismic'];bindings={};headers={};conventions=[]
@@ -55,10 +83,12 @@ class ProjectSeismicInputsUI:
             if not path:raise ValueError('请选择项目'+('密度体' if kind=='density' else '波阻抗体'))
             if seismic[kind+'_unit'] not in UNITS[physical]:raise ValueError('请明确确认'+('密度' if kind=='density' else '波阻抗')+'源单位，不能使用 Amplitude 代替物理单位。')
             if entry:
-                if entry.get('preflight') and (entry['preflight']['stamp']!=stamp(self.project.resolve(path)) or entry['preflight'].get('headers')!=entry['headers']):
+                entry_headers=self.seismic_entry_headers(entry)
+                preflight=entry.get('preflight') if isinstance(entry.get('preflight'),dict) else None
+                if preflight and (preflight.get('stamp')!=stamp(self.project.resolve(path)) or preflight.get('headers')!=entry_headers):
                     raise ValueError(Path(path).name+' 已改变，请从项目栏打开地震属性，重新预检后再预测。')
-                headers[kind]=deepcopy(entry['headers']);conventions.append(entry.get('time_convention','twt'))
-                bindings[kind]=dict(path=str(self.project.resolve(path)),unit=seismic[kind+'_unit'],headers=deepcopy(entry['headers']),time_convention=entry.get('time_convention','twt'))
+                headers[kind]=deepcopy(entry_headers);conventions.append(entry.get('time_convention','twt'))
+                bindings[kind]=dict(path=str(self.project.resolve(path)),unit=seismic[kind+'_unit'],headers=deepcopy(entry_headers),time_convention=entry.get('time_convention','twt'))
             else:
                 headers[kind]=deepcopy(seismic['header_fields']);conventions.append(seismic['time_convention'])
         if len(set(conventions))!=1:raise ValueError('密度体与波阻抗体的单/双程时间类型不一致，请先核对项目对象设置。')
